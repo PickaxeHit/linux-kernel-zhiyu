@@ -102,6 +102,7 @@ struct q6apm_dai_data {
 	struct device *dev;
 	long long sid;
 	bool use_scm_assign;
+	bool defer_pcm_map;
 	bool has_reserved_mem;
 	size_t reserved_buf_size;
 	struct mutex scm_lock; /* protects scm_regions and num_scm_regions */
@@ -202,7 +203,8 @@ static const struct snd_pcm_hardware q6apm_dai_hardware_capture = {
 				 SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME |
 				 SNDRV_PCM_INFO_NO_REWINDS | SNDRV_PCM_INFO_SYNC_APPLPTR |
 				 SNDRV_PCM_INFO_BATCH),
-	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE),
+	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
+				 SNDRV_PCM_FMTBIT_S32_LE),
 	.rates =                SNDRV_PCM_RATE_8000_48000,
 	.rate_min =             8000,
 	.rate_max =             48000,
@@ -222,7 +224,8 @@ static const struct snd_pcm_hardware q6apm_dai_hardware_playback = {
 				 SNDRV_PCM_INFO_PAUSE | SNDRV_PCM_INFO_RESUME |
 				 SNDRV_PCM_INFO_NO_REWINDS | SNDRV_PCM_INFO_SYNC_APPLPTR |
 				 SNDRV_PCM_INFO_BATCH),
-	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE),
+	.formats =              (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
+				 SNDRV_PCM_FMTBIT_S32_LE),
 	.rates =                SNDRV_PCM_RATE_8000_192000,
 	.rate_min =             8000,
 	.rate_max =             192000,
@@ -342,7 +345,16 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
 	cfg.direction = substream->stream;
 	cfg.sample_rate = runtime->rate;
 	cfg.num_channels = runtime->channels;
-	cfg.bit_width = prtd->bits_per_sample;
+	/*
+	 * The speaker path is 32-bit end to end (Android resource manager:
+	 * TDM-LPAIF-RX-SECONDARY, bit_width 32, S24_LE payload).  A S16_LE
+	 * userspace format would otherwise hand the DSP's PCM decoder a
+	 * 16-bit width, which it rejects outright.
+	 */
+	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		cfg.bit_width = 32;
+	else
+		cfg.bit_width = prtd->bits_per_sample;
 	cfg.fmt = SND_AUDIOCODEC_PCM;
 	audioreach_set_default_channel_mapping(cfg.channel_map, runtime->channels);
 	if (prtd->state) {
@@ -473,6 +485,10 @@ static int q6apm_dai_trigger(struct snd_soc_component *component,
 	return ret;
 }
 
+static int q6apm_dai_memory_map(struct snd_soc_component *component,
+			       struct snd_pcm_substream *substream,
+			       int graph_id, bool is_push_pull);
+
 static int q6apm_dai_open(struct snd_soc_component *component,
 			  struct snd_pcm_substream *substream)
 {
@@ -514,7 +530,7 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	ret = snd_pcm_hw_constraint_integer(runtime, SNDRV_PCM_HW_PARAM_PERIODS);
 	if (ret < 0) {
 		dev_err(dev, "snd_pcm_hw_constraint_integer failed\n");
-		goto err;
+		goto close_graph;
 	}
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
@@ -525,7 +541,7 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 						   BUFFER_BYTES_MIN, buf_max);
 		if (ret < 0) {
 			dev_err(dev, "constraint for buffer bytes min max ret = %d\n", ret);
-			goto err;
+			goto close_graph;
 		}
 	}
 
@@ -533,13 +549,21 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 480);
 	if (ret < 0) {
 		dev_err(dev, "constraint for period bytes step ret = %d\n", ret);
-		goto err;
+		goto close_graph;
 	}
 
 	ret = snd_pcm_hw_constraint_step(runtime, 0, SNDRV_PCM_HW_PARAM_BUFFER_SIZE, 480);
 	if (ret < 0) {
 		dev_err(dev, "constraint for buffer bytes step ret = %d\n", ret);
-		goto err;
+		goto close_graph;
+	}
+
+	/* On Zhiyu the topology graph is available only after PCM creation. */
+	if (pdata->defer_pcm_map) {
+		ret = q6apm_dai_memory_map(component, substream, graph_id,
+					   q6apm_is_graph_in_push_pull_mode(prtd->graph));
+		if (ret)
+			goto close_graph;
 	}
 
 	runtime->private_data = prtd;
@@ -561,6 +585,8 @@ static int q6apm_dai_open(struct snd_soc_component *component,
 	}
 
 	return 0;
+close_graph:
+	q6apm_graph_close(prtd->graph);
 err:
 	kfree(prtd);
 
@@ -636,10 +662,18 @@ static int q6apm_dai_hw_params(struct snd_soc_component *component,
 
 	switch (params_format(params)) {
 	case SNDRV_PCM_FORMAT_S16_LE:
-		prtd->bits_per_sample = 16;
+		/*
+		 * The speaker graph runs 32-bit end to end; the shared-memory
+		 * endpoint has to be told the same width or the DSP rejects
+		 * every DATA_CMD_WR_SH_MEM_EP_DATA_BUFFER (write() -> EIO).
+		 */
+		prtd->bits_per_sample = 32;
 		break;
 	case SNDRV_PCM_FORMAT_S24_LE:
-		prtd->bits_per_sample = 24;
+		prtd->bits_per_sample = 32;
+		break;
+	case SNDRV_PCM_FORMAT_S32_LE:
+		prtd->bits_per_sample = 32;
 		break;
 	default:
 		return -EINVAL;
@@ -673,20 +707,17 @@ static int q6apm_dai_memory_map(struct snd_soc_component *component,
 		phys = substream->dma_buffer.addr | (pdata->sid << 32);
 
 	ret = q6apm_map_memory_fixed_region(dev, graph_id, phys, buf_max);
-	if (ret < 0)
-		dev_err(dev, "Audio Start: Buffer Allocation failed rc = %d\n",	ret);
+	if (ret)
+		return ret;
 
 	if (is_push_pull) {
-		if (pdata->sid < 0)
-			phys = substream->dma_buffer.addr + buf_max;
-		else
-			phys = (substream->dma_buffer.addr + buf_max) | (pdata->sid << 32);
+		phys = substream->dma_buffer.addr + buf_max;
+		if (pdata->sid >= 0)
+			phys |= pdata->sid << 32;
 
 		ret = q6apm_map_pos_buffer(dev, graph_id, phys, POS_BUFFER_BYTES);
-		if (ret < 0)
-			dev_err(dev, "Audio Start: Buffer Allocation failed rc = %d\n",	ret);
-	} else {
-
+		if (ret)
+			q6apm_unmap_memory_fixed_region(dev, graph_id);
 	}
 
 	return ret;
@@ -701,6 +732,18 @@ static int q6apm_dai_pcm_new(struct snd_soc_component *component, struct snd_soc
 	int graph_id, ret;
 	bool is_push_pull;
 	struct snd_pcm_substream *substream = NULL;
+	/*
+	 * Four TDM slots feed the four AW882xx amplifiers (bottom-left,
+	 * bottom-right, top-left, top-right).  Publishing the channel map lets
+	 * PipeWire/WirePlumber present a normal quad speaker layout instead of
+	 * four anonymous AUX channels, so stereo is mixed onto all four.
+	 */
+	static const struct snd_pcm_chmap_elem q6apm_chmap_4ch[] = {
+		{ .channels = 4,
+		  .map = { SNDRV_CHMAP_FL, SNDRV_CHMAP_FR,
+			   SNDRV_CHMAP_RL, SNDRV_CHMAP_RR } },
+		{ }
+	};
 
 	pdata = snd_soc_component_get_drvdata(component);
 	if (!pdata)
@@ -711,6 +754,11 @@ static int q6apm_dai_pcm_new(struct snd_soc_component *component, struct snd_soc
 
 	graph_id = cpu_dai->driver->id;
 
+	if (pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream)
+		snd_pcm_add_chmap_ctls(pcm, SNDRV_PCM_STREAM_PLAYBACK,
+				       q6apm_chmap_4ch, 4, 0, NULL);
+
+	/* Note: DSP backend dais are uni-directional ONLY(either playback or capture) */
 	if (pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream)
 		substream = pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream;
 	else  if (pcm->streams[SNDRV_PCM_STREAM_CAPTURE].substream)
@@ -738,6 +786,9 @@ static int q6apm_dai_pcm_new(struct snd_soc_component *component, struct snd_soc
 				return ret;
 			}
 		}
+
+		if (pdata->defer_pcm_map)
+			return 0;
 
 		ret = q6apm_dai_memory_map(component, substream, graph_id, is_push_pull);
 		if (ret) {
@@ -1201,6 +1252,7 @@ static int q6apm_dai_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	pdata->dev = dev;
+	pdata->defer_pcm_map = of_machine_is_compatible("lenovo,zhiyu");
 	mutex_init(&pdata->scm_lock);
 
 	rc = of_parse_phandle_with_fixed_args(node, "iommus", 1, 0, &args);

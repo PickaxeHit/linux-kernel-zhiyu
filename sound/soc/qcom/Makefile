@@ -50,3 +50,6 @@ obj-$(CONFIG_SND_SOC_QDSP6) += qdsp6/
 
 snd-soc-qcom-qaif-y := qaif-cpu.o qaif-platform.o qaif-shikra.o
 obj-$(CONFIG_SND_SOC_QCOM_QAIF) += snd-soc-qcom-qaif.o
+
+snd-soc-sm8750-objs := sm8750.o
+obj-$(CONFIG_SND_SOC_SM8750) += snd-soc-sm8750.o
