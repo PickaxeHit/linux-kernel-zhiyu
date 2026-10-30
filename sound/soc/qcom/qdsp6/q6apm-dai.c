@@ -525,13 +525,20 @@ static snd_pcm_uframes_t q6apm_dai_pointer(struct snd_soc_component *component,
 		ptr = bytes_to_frames(runtime, index);
 		return ptr;
 	}
-	/*
-	 * The hw pointer counts the period buffers the DSP has returned in
-	 * this lap, 1..periods. A full lap is the start of the ring again:
-	 * report 0 rather than one frame less, so that the position of a
-	 * drained buffer reaches appl_ptr and ALSA sees the underrun.
-	 */
-	ptr = q6apm_get_hw_pointer(prtd->graph, substream->stream) % runtime->periods;
+	{
+		int hw = q6apm_get_hw_pointer(prtd->graph, substream->stream);
+
+		pr_debug_ratelimited("ar-ptr: graph %px hw %d period %lu\n",
+				     prtd->graph, hw, (unsigned long)runtime->period_size);
+
+		/*
+		 * The hw pointer counts the period buffers the DSP has returned in
+		 * this lap, 1..periods. A full lap is the start of the ring again:
+		 * report 0 rather than one frame less, so that the position of a
+		 * drained buffer reaches appl_ptr and ALSA sees the underrun.
+		 */
+		ptr = hw % runtime->periods;
+	}
 
 	return ptr * runtime->period_size;
 }
