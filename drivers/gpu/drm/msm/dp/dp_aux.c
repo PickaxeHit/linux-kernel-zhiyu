@@ -279,13 +279,13 @@ static void msm_dp_aux_transfer_helper(struct msm_dp_aux_private *aux,
 {
 	struct drm_dp_aux_msg helper_msg;
 	u32 message_size = 0x10;
+	u32 const edid_address = 0x50;
 	u32 segment_address = 0x30;
 	u32 const edid_block_length = 0x80;
-	bool i2c_mot = input_msg->request & DP_AUX_I2C_MOT;
 	bool i2c_read = input_msg->request &
 		(DP_AUX_I2C_READ & DP_AUX_NATIVE_READ);
 
-	if (!i2c_mot || !i2c_read || (input_msg->size == 0))
+	if (input_msg->address != edid_address || !i2c_read || !input_msg->size)
 		return;
 
 	/*
@@ -326,7 +326,7 @@ static void msm_dp_aux_transfer_helper(struct msm_dp_aux_private *aux,
 	 * native AUX transfer function.
 	 */
 	memset(&helper_msg, 0, sizeof(helper_msg));
-	helper_msg.address = input_msg->address;
+	helper_msg.address = edid_address;
 	helper_msg.buffer = &aux->offset;
 	helper_msg.size = 1;
 	msm_dp_aux_cmd_fifo_tx(aux, &helper_msg);
@@ -396,13 +396,11 @@ static ssize_t msm_dp_aux_transfer(struct drm_dp_aux *msm_dp_aux,
 	aux->read = msg->request & (DP_AUX_I2C_READ & DP_AUX_NATIVE_READ);
 	aux->cmd_busy = true;
 
-	if (aux->read) {
-		aux->no_send_addr = true;
-		aux->no_send_stop = false;
-	} else {
-		aux->no_send_addr = true;
-		aux->no_send_stop = true;
-	}
+	aux->no_send_addr = true;
+	if (msg->address == 0x50 || msg->address == 0x30)
+		aux->no_send_stop = !aux->read;
+	else
+		aux->no_send_stop = msg->request & DP_AUX_I2C_MOT;
 
 	ret = msm_dp_aux_cmd_fifo_tx(aux, msg);
 	if (ret < 0) {
@@ -709,6 +707,8 @@ struct drm_dp_aux *msm_dp_aux_get(struct device *dev,
 	aux->msm_dp_aux.dev = dev;
 	aux->msm_dp_aux.transfer = msm_dp_aux_transfer;
 	aux->msm_dp_aux.wait_hpd_asserted = msm_dp_wait_hpd_asserted;
+	/* The hardware driver does not issue address-only transactions. */
+	aux->msm_dp_aux.no_zero_sized = true;
 	drm_dp_aux_init(&aux->msm_dp_aux);
 
 	return &aux->msm_dp_aux;
