@@ -1536,16 +1536,25 @@ static const struct reset_control_ops ufs_qcom_reset_ops = {
 static int ufs_qcom_icc_init_sleep_floor(struct device *dev)
 {
 	static const char *const names[] = { "ufs-ddr", "cpu-ufs" };
+	const char *prop = "qcom,icc-sleep-floor-kbps";
 	struct icc_path *path;
-	u32 peak;
-	int ret, i;
+	u32 peaks[ARRAY_SIZE(names)];
+	int count, ret, i;
 
-	if (!device_property_present(dev, "qcom,icc-sleep-floor-kbps"))
+	if (!device_property_present(dev, prop))
 		return 0;
 
-	ret = device_property_read_u32(dev, "qcom,icc-sleep-floor-kbps", &peak);
+	count = device_property_count_u32(dev, prop);
+	if (count != 1 && count != ARRAY_SIZE(names))
+		return dev_err_probe(dev, -EINVAL, "invalid interconnect floor length\n");
+
+	ret = device_property_read_u32_array(dev, prop, peaks, count);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to read interconnect floor\n");
+
+	/* Existing boards use one peak for both paths. */
+	if (count == 1)
+		peaks[1] = peaks[0];
 
 	/*
 	 * Keep independent requests so clock gating and gear changes can still
@@ -1553,13 +1562,16 @@ static int ufs_qcom_icc_init_sleep_floor(struct device *dev)
 	 * RPMh sleep bucket, since a vote for active and wake alone is too late.
 	 */
 	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		if (!peaks[i])
+			continue;
+
 		path = devm_of_icc_get(dev, names[i]);
 		if (IS_ERR(path))
 			return dev_err_probe(dev, PTR_ERR(path),
 					     "failed to acquire %s floor path\n", names[i]);
 
 		icc_set_tag(path, QCOM_ICC_TAG_ALWAYS);
-		ret = icc_set_bw(path, 1, peak);
+		ret = icc_set_bw(path, 1, peaks[i]);
 		if (ret)
 			return dev_err_probe(dev, ret, "failed to set %s floor\n", names[i]);
 	}
