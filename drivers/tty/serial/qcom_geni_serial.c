@@ -12,7 +12,9 @@
 
 #include <linux/clk.h>
 #include <linux/console.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/gpio/consumer.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/irq.h>
@@ -153,6 +155,9 @@ struct qcom_geni_serial_port {
 	bool rx_tx_swap;
 	bool cts_rts_swap;
 	bool manual_flow;
+	struct gpio_desc *tx_en_gpio;
+	u32 tx_en_delay_us;
+	bool tx_en_active;
 	bool tx_kick_enabled;
 	struct irq_work tx_kick;
 	struct qcom_geni_private_data private_data;
@@ -211,6 +216,17 @@ static void qcom_geni_set_rs485_mode(struct uart_port *uport, u32 flag)
 		rfr |= UART_RFR_READY;
 
 	writel(rfr, uport->membase + SE_UART_MANUAL_RFR);
+}
+
+static void qcom_geni_set_tx_en(struct qcom_geni_serial_port *port, bool enable)
+{
+	if (!port->tx_en_gpio || port->tx_en_active == enable)
+		return;
+
+	gpiod_set_value(port->tx_en_gpio, enable ? 1 : 0);
+	port->tx_en_active = enable;
+	if (enable && port->tx_en_delay_us)
+		udelay(port->tx_en_delay_us);
 }
 
 static int qcom_geni_serial_request_port(struct uart_port *uport)
@@ -821,6 +837,15 @@ static void qcom_geni_serial_stop_tx_dma(struct uart_port *uport)
 				      port->tx_remaining);
 		port->tx_dma_addr = 0;
 	}
+
+	if (port->tx_en_gpio) {
+		u32 irq_en = readl(uport->membase + SE_GENI_M_IRQ_EN);
+
+		if (irq_en & M_CMD_DONE_EN)
+			writel(irq_en & ~M_CMD_DONE_EN,
+			       uport->membase + SE_GENI_M_IRQ_EN);
+	}
+	qcom_geni_set_tx_en(port, false);
 }
 
 static void qcom_geni_serial_start_tx_dma(struct uart_port *uport)
@@ -843,6 +868,16 @@ static void qcom_geni_serial_start_tx_dma(struct uart_port *uport)
 	trace_geni_serial_tx_data(uport->dev, tail, xmit_size);
 
 	qcom_geni_set_rs485_mode(uport, SER_RS485_RTS_ON_SEND);
+	qcom_geni_set_tx_en(port, true);
+
+	if (port->tx_en_gpio) {
+		u32 irq_en = readl(uport->membase + SE_GENI_M_IRQ_EN);
+
+		writel(M_CMD_DONE_EN, uport->membase + SE_GENI_M_IRQ_CLEAR);
+		if (!(irq_en & M_CMD_DONE_EN))
+			writel(irq_en | M_CMD_DONE_EN,
+			       uport->membase + SE_GENI_M_IRQ_EN);
+	}
 
 	qcom_geni_serial_setup_tx(uport, xmit_size);
 
@@ -860,8 +895,11 @@ static void qcom_geni_serial_start_tx_dma(struct uart_port *uport)
 
 static void qcom_geni_serial_start_tx_fifo(struct uart_port *uport)
 {
+	struct qcom_geni_serial_port *port = to_dev_port(uport);
 	unsigned char c;
 	u32 irq_en;
+
+	qcom_geni_set_tx_en(port, true);
 
 	/*
 	 * Start a new transfer in case the previous command was cancelled and
@@ -908,12 +946,14 @@ static void qcom_geni_serial_restart_tx(struct irq_work *work)
 
 static void qcom_geni_serial_stop_tx_fifo(struct uart_port *uport)
 {
+	struct qcom_geni_serial_port *port = to_dev_port(uport);
 	u32 irq_en;
 
 	irq_en = readl(uport->membase + SE_GENI_M_IRQ_EN);
 	irq_en &= ~(M_CMD_DONE_EN | M_TX_FIFO_WATERMARK_EN);
 	writel(0, uport->membase + SE_GENI_TX_WATERMARK_REG);
 	writel(irq_en, uport->membase + SE_GENI_M_IRQ_EN);
+	qcom_geni_set_tx_en(port, false);
 }
 
 static void __qcom_geni_serial_cancel_tx_cmd(struct uart_port *uport)
@@ -1253,6 +1293,17 @@ static irqreturn_t qcom_geni_serial_isr(int isr, void *dev)
 	if (dma) {
 		if (dma_tx_status & TX_DMA_DONE) {
 			qcom_geni_serial_handle_tx_dma(uport);
+			if (!port->tx_dma_addr && !port->tx_en_gpio)
+				qcom_geni_set_rs485_mode(uport, SER_RS485_RTS_AFTER_SEND);
+		}
+		if (port->tx_en_gpio && (m_irq_status & M_CMD_DONE_EN) &&
+		    !port->tx_dma_addr && !qcom_geni_serial_main_active(uport)) {
+			u32 cur_en = readl(uport->membase + SE_GENI_M_IRQ_EN);
+
+			if (cur_en & M_CMD_DONE_EN)
+				writel(cur_en & ~M_CMD_DONE_EN,
+				       uport->membase + SE_GENI_M_IRQ_EN);
+			qcom_geni_set_tx_en(port, false);
 			qcom_geni_set_rs485_mode(uport, SER_RS485_RTS_AFTER_SEND);
 		}
 	} else if (m_irq_status & m_irq_en &
@@ -1978,6 +2029,20 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 
 	if (of_property_read_bool(pdev->dev.of_node, "cts-rts-swap"))
 		port->cts_rts_swap = true;
+
+	if (!data->console) {
+		port->tx_en_gpio = devm_gpiod_get_optional(&pdev->dev, "tx-en",
+							   GPIOD_OUT_LOW);
+		if (IS_ERR(port->tx_en_gpio)) {
+			ret = dev_err_probe(&pdev->dev, PTR_ERR(port->tx_en_gpio),
+					    "Failed to get tx-en GPIO\n");
+			goto error;
+		}
+		of_property_read_u32(pdev->dev.of_node, "qcom,tx-en-delay-us",
+				     &port->tx_en_delay_us);
+		if (port->tx_en_delay_us > 10000)
+			port->tx_en_delay_us = 10000;
+	}
 
 	port->private_data.drv = drv;
 	uport->private_data = &port->private_data;
