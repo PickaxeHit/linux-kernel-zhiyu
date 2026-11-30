@@ -768,4 +768,16 @@ config KEYBOARD_CYPRESS_SF
 	  To compile this driver as a module, choose M here: the
 	  module will be called cypress-sf.
 
+config KEYBOARD_LENOVO_POGO
+	tristate "Lenovo TB378FC magnetic pogo-pin keyboard and touchpad"
+	depends on SERIAL_DEV_BUS && GPIOLIB
+	depends on DRM || !DRM
+	help
+	  Say Y here to support the Lenovo Xiaoxin Pad Pro GT 13 (TB378FC)
+	  magnetic pogo-pin keyboard and multitouch touchpad connected over a
+	  half-duplex serial bus.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called lenovo_pogo_keyboard.
+
 endif
