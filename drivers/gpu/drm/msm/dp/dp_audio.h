@@ -22,6 +22,9 @@ struct msm_dp_audio {
 	u32 bw_code;
 };
 
+void msm_dp_audio_link_enable(struct msm_dp_audio *audio, u32 bw_code, u32 lanes);
+void msm_dp_audio_link_disable(struct msm_dp_audio *audio);
+
 /**
  * msm_dp_audio_get()
  *

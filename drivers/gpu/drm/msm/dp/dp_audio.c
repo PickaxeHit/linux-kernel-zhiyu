@@ -6,6 +6,7 @@
 
 #define pr_fmt(fmt)	"[drm-dp] %s: " fmt, __func__
 
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 
 #include <drm/display/drm_dp_helper.h>
@@ -23,6 +24,9 @@ struct msm_dp_audio_private {
 	struct drm_device *drm_dev;
 	void __iomem *link_base;
 
+	struct mutex lock;
+	bool link_ready;
+	bool enabled;
 	u32 channels;
 
 	struct msm_dp_audio msm_dp_audio;
@@ -265,74 +269,72 @@ static struct msm_dp_audio_private *msm_dp_audio_get_data(struct msm_dp *msm_dp_
 	return container_of(msm_dp_audio, struct msm_dp_audio_private, msm_dp_audio);
 }
 
+void msm_dp_audio_link_enable(struct msm_dp_audio *dp_audio, u32 bw_code, u32 lanes)
+{
+	struct msm_dp_audio_private *audio =
+		container_of(dp_audio, struct msm_dp_audio_private, msm_dp_audio);
+
+	guard(mutex)(&audio->lock);
+	dp_audio->bw_code = bw_code;
+	dp_audio->lane_count = lanes;
+	audio->link_ready = true;
+}
+
+static void msm_dp_audio_stop(struct msm_dp_audio_private *audio)
+{
+	if (!audio->enabled)
+		return;
+
+	msm_dp_audio_enable(audio, false);
+	audio->enabled = false;
+}
+
+void msm_dp_audio_link_disable(struct msm_dp_audio *dp_audio)
+{
+	struct msm_dp_audio_private *audio =
+		container_of(dp_audio, struct msm_dp_audio_private, msm_dp_audio);
+
+	guard(mutex)(&audio->lock);
+	audio->link_ready = false;
+	msm_dp_audio_stop(audio);
+}
+
 int msm_dp_audio_prepare(struct drm_bridge *bridge,
 			 struct drm_connector *connector,
 			 struct hdmi_codec_daifmt *daifmt,
 			 struct hdmi_codec_params *params)
 {
-	int rc = 0;
-	struct msm_dp_audio_private *audio;
-	struct msm_dp *msm_dp_display;
+	struct msm_dp *dp = to_dp_bridge(bridge)->msm_dp_display;
+	struct msm_dp_audio_private *audio = msm_dp_audio_get_data(dp);
 
-	msm_dp_display = to_dp_bridge(bridge)->msm_dp_display;
+	if (IS_ERR(audio))
+		return PTR_ERR(audio);
 
-	/*
-	 * there could be cases where sound card can be opened even
-	 * before OR even when DP is not connected . This can cause
-	 * unclocked access as the audio subsystem relies on the DP
-	 * driver to maintain the correct state of clocks. To protect
-	 * such cases check for connection status and bail out if not
-	 * connected.
-	 */
-	if (!msm_dp_display->power_on)
-		goto end;
-
-	audio = msm_dp_audio_get_data(msm_dp_display);
-	if (IS_ERR(audio)) {
-		rc = PTR_ERR(audio);
-		goto end;
-	}
+	guard(mutex)(&audio->lock);
+	if (!audio->link_ready)
+		return -ENODEV;
 
 	audio->channels = params->channels;
-
 	msm_dp_audio_setup_sdp(audio);
 	msm_dp_audio_setup_acr(audio);
 	msm_dp_audio_safe_to_exit_level(audio);
 	msm_dp_audio_enable(audio, true);
-	msm_dp_display_signal_audio_start(msm_dp_display);
-	msm_dp_display->audio_enabled = true;
+	audio->enabled = true;
 
-end:
-	return rc;
+	return 0;
 }
 
 void msm_dp_audio_shutdown(struct drm_bridge *bridge,
-			   struct drm_connector *connecter)
+			   struct drm_connector *connector)
 {
-	struct msm_dp_audio_private *audio;
-	struct msm_dp *msm_dp_display;
+	struct msm_dp *dp = to_dp_bridge(bridge)->msm_dp_display;
+	struct msm_dp_audio_private *audio = msm_dp_audio_get_data(dp);
 
-	msm_dp_display = to_dp_bridge(bridge)->msm_dp_display;
-	audio = msm_dp_audio_get_data(msm_dp_display);
-	if (IS_ERR(audio)) {
-		DRM_ERROR("failed to get audio data\n");
-		return;
-	}
-
-	/*
-	 * if audio was not enabled there is no need
-	 * to execute the shutdown and we can bail out early.
-	 * This also makes sure that we dont cause an unclocked
-	 * access when audio subsystem calls this without DP being
-	 * connected. is_connected cannot be used here as its set
-	 * to false earlier than this call
-	 */
-	if (!msm_dp_display->audio_enabled)
+	if (IS_ERR(audio))
 		return;
 
-	msm_dp_audio_enable(audio, false);
-	/* signal the dp display to safely shutdown clocks */
-	msm_dp_display_signal_audio_complete(msm_dp_display);
+	guard(mutex)(&audio->lock);
+	msm_dp_audio_stop(audio);
 }
 
 struct msm_dp_audio *msm_dp_audio_get(struct platform_device *pdev,
@@ -356,6 +358,7 @@ struct msm_dp_audio *msm_dp_audio_get(struct platform_device *pdev,
 
 	audio->pdev = pdev;
 	audio->link_base = link_base;
+	mutex_init(&audio->lock);
 
 	msm_dp_audio = &audio->msm_dp_audio;
 
