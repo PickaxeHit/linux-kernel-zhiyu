@@ -57,6 +57,20 @@ properties:
   reg:
     maxItems: 1
 
+  tx-en-gpios:
+    maxItems: 1
+    description:
+      Optional GPIO specifying an external half-duplex TX transceiver
+      enable signal asserted before UART transmission and deasserted once
+      transfer completes.
+
+  qcom,tx-en-delay-us:
+    description:
+      Delay in microseconds to wait after asserting tx-en-gpios before starting
+      TX DMA or FIFO output.
+    default: 0
+    maximum: 10000
+
 required:
   - compatible
   - clocks
