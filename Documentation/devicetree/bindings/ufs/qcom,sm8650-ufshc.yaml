@@ -69,12 +69,14 @@ properties:
     description: phandle to the Inline Crypto Engine node
 
   qcom,icc-sleep-floor-kbps:
-    $ref: /schemas/types.yaml#/definitions/uint32
-    minimum: 1
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 2
     description:
-      Minimum peak bandwidth in kilobytes per second for the ufs-ddr and
-      cpu-ufs interconnect paths, including during system suspend. Some
-      boards require these votes in the RPMh sleep state to resume reliably.
+      Minimum peak bandwidth in kilobytes per second during system suspend.
+      A single value applies to both the ufs-ddr and cpu-ufs paths. With two
+      values, the first applies to ufs-ddr and the second to cpu-ufs. Zero
+      leaves the corresponding path without a suspend floor vote.
 
 dependencies:
   qcom,icc-sleep-floor-kbps: [interconnects, interconnect-names]
