@@ -539,6 +539,15 @@ static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct s
 				return PTR_ERR(graph);
 			}
 			dai_data->graph[dai->id] = graph;
+		} else {
+			/*
+			 * DPCM prepares the backend before the frontend. The
+			 * frontend can still have this shared graph running
+			 * after a PCM drop or XRUN.
+			 */
+			rc = q6apm_graph_stop(dai_data->graph[dai->id]);
+			if (rc)
+				return rc;
 		}
 		cfg->direction = substream->stream;
 		rc = q6apm_graph_media_format_device(dai_data->graph[dai->id], cfg);
