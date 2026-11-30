@@ -65,9 +65,6 @@ struct msm_dp_display_private {
 
 	struct msm_dp msm_dp_display;
 
-	/* wait for audio signaling */
-	struct completion audio_comp;
-
 	/* HPD IRQ handling */
 	spinlock_t irq_thread_lock;
 	u32 hpd_isr_status;
@@ -182,24 +179,6 @@ static struct msm_dp_display_private *dev_get_dp_display_private(struct device *
 	struct msm_dp *dp = dev_get_drvdata(dev);
 
 	return container_of(dp, struct msm_dp_display_private, msm_dp_display);
-}
-
-void msm_dp_display_signal_audio_start(struct msm_dp *msm_dp_display)
-{
-	struct msm_dp_display_private *dp;
-
-	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
-
-	reinit_completion(&dp->audio_comp);
-}
-
-void msm_dp_display_signal_audio_complete(struct msm_dp *msm_dp_display)
-{
-	struct msm_dp_display_private *dp;
-
-	dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
-
-	complete_all(&dp->audio_comp);
 }
 
 static int msm_dp_display_bind(struct device *dev, struct device *master,
@@ -680,10 +659,9 @@ static int msm_dp_display_post_enable(struct msm_dp *msm_dp_display)
 
 	rate = dp->link->link_params.rate;
 
-	if (dp->audio_supported) {
-		dp->audio->bw_code = drm_dp_link_rate_to_bw_code(rate);
-		dp->audio->lane_count = dp->link->link_params.num_lanes;
-	}
+	if (dp->audio_supported)
+		msm_dp_audio_link_enable(dp->audio, drm_dp_link_rate_to_bw_code(rate),
+					dp->link->link_params.num_lanes);
 
 	/* signal the connect event late to synchronize video and display */
 	msm_dp_display_handle_plugged_change(msm_dp_display, true);
@@ -692,22 +670,6 @@ static int msm_dp_display_post_enable(struct msm_dp *msm_dp_display)
 		msm_dp_ctrl_config_psr(dp->ctrl, dp->panel);
 
 	return 0;
-}
-
-static void msm_dp_display_audio_notify_disable(struct msm_dp_display_private *dp)
-{
-	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
-
-	/* wait only if audio was enabled */
-	if (msm_dp_display->audio_enabled) {
-		/* signal the disconnect event */
-		msm_dp_display_handle_plugged_change(msm_dp_display, false);
-		if (!wait_for_completion_timeout(&dp->audio_comp,
-				HZ * 5))
-			DRM_ERROR("audio comp timeout\n");
-	}
-
-	msm_dp_display->audio_enabled = false;
 }
 
 static int msm_dp_display_disable(struct msm_dp_display_private *dp,
@@ -1233,8 +1195,6 @@ static int msm_dp_display_probe(struct platform_device *pdev)
 	/* Store DP audio handle inside DP display */
 	dp->msm_dp_display.msm_dp_audio = dp->audio;
 
-	init_completion(&dp->audio_comp);
-
 	platform_set_drvdata(pdev, &dp->msm_dp_display);
 
 	rc = devm_pm_runtime_enable(&pdev->dev);
@@ -1475,6 +1435,8 @@ void msm_dp_display_atomic_disable(struct msm_dp *dp)
 	if (!dp->power_on)
 		return;
 
+	/* Stop sending audio while the link registers are still clocked. */
+	msm_dp_audio_link_disable(msm_dp_display->audio);
 	msm_dp_ctrl_push_idle(msm_dp_display->ctrl);
 }
 
@@ -1496,7 +1458,7 @@ void msm_dp_display_atomic_post_disable(struct msm_dp *dp)
 	if (dp->is_edp)
 		msm_dp_hpd_unplug_handle(msm_dp_display);
 
-	msm_dp_display_audio_notify_disable(msm_dp_display);
+	msm_dp_display_handle_plugged_change(dp, false);
 
 	msm_dp_display_disable(msm_dp_display, msm_dp_display->panel);
 
