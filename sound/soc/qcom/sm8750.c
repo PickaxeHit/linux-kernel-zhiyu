@@ -10,11 +10,13 @@
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/workqueue.h>
+#include <sound/jack.h>
 #include <sound/soc.h>
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
 #include <sound/soc-dapm.h>
 #include <sound/pcm_params.h>
 
+#include "common.h"
 #include "qdsp6/q6prm.h"
 #include "sdw.h"
 
@@ -100,6 +102,35 @@ SND_SOC_DAILINK_DEFS(wcd_capture,
 					COMP_CODEC("soundwire@7630000", "SDW Pin0"),
 					COMP_CODEC("6ae0000.codec", "tx_macro_tx1")),
 		     DAILINK_COMP_ARRAY(COMP_PLATFORM("q6apm-lpass-dais")));
+
+SND_SOC_DAILINK_DEFS(dp_playback,
+			     DAILINK_COMP_ARRAY(COMP_CPU("DISPLAY_PORT_RX_0")),
+			     DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "i2s-hifi")),
+			     DAILINK_COMP_ARRAY(COMP_PLATFORM(NULL)));
+
+static int sm8750_dp_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_jack *jack;
+	int ret;
+
+	jack = devm_kzalloc(rtd->card->dev, sizeof(*jack), GFP_KERNEL);
+	if (!jack)
+		return -ENOMEM;
+
+	ret = qcom_snd_dp_jack_setup(rtd, jack, 0);
+	if (ret)
+		return ret;
+
+	return snd_soc_component_set_jack(cpu->component, jack, rtd);
+}
+
+static void sm8750_dp_exit(struct snd_soc_pcm_runtime *rtd)
+{
+	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
+
+	snd_soc_component_set_jack(cpu->component, NULL, NULL);
+}
 
 /*
  * Vendor resources put the speakers on a 4-slot TDM frame; each amp receives
@@ -370,6 +401,14 @@ static struct snd_soc_dai_link sm8750_dai_links[] = {
 		.be_hw_params_fixup = sm8750_capture_be_fixup,
 		.ops = &sm8750_capture_ops,
 		SND_SOC_DAILINK_REG(wcd_capture),
+	},
+	{
+		.name = "DisplayPort",
+		.stream_name = "DISPLAY_PORT_RX_0 Playback",
+		.no_pcm = 1,
+		.init = sm8750_dp_init,
+		.exit = sm8750_dp_exit,
+		SND_SOC_DAILINK_REG(dp_playback),
 	},
 };
 
@@ -758,6 +797,14 @@ static int sm8750_platform_probe(struct platform_device *pdev)
 			}
 		}
 	}
+
+	/* The DRM bridge's codec is matched against its DP controller node. */
+	dp_playback_codecs[0].of_node = of_find_node_by_path(
+		"/soc@0/display-subsystem@ae00000/displayport-controller@af54000");
+	if (!dp_playback_codecs[0].of_node)
+		card->num_links--;
+	else
+		dp_playback_platforms[0].of_node = sm8750_dai_links[1].platforms[0].of_node;
 
 	ret = devm_snd_soc_register_component(&pdev->dev, &sm8750_fe_component,
 					      sm8750_fe_dai,
