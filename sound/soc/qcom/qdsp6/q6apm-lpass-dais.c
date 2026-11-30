@@ -10,6 +10,8 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
+#include <sound/jack.h>
 #include <sound/pcm.h>
 #include <sound/soc.h>
 #include <sound/pcm_params.h>
@@ -28,6 +30,12 @@ struct q6apm_dai_priv_data {
 };
 
 struct q6apm_lpass_dai_data {
+	struct snd_soc_jack *dp_jack;
+	struct snd_soc_pcm_runtime *dp_rtd;
+	struct notifier_block dp_notifier;
+	struct work_struct dp_recover_work;
+	atomic_t dp_needs_prepare;
+	bool dp_close_pending;
 	struct q6apm_graph *graph[APM_PORT_MAX];
 	bool is_port_started[APM_PORT_MAX];
 	struct audioreach_module_config module_config[APM_PORT_MAX];
@@ -224,10 +232,31 @@ static const struct kernel_param_ops q6apm_lpass_dai_spk_rotation_ops = {
 module_param_cb(spk_rotation, &q6apm_lpass_dai_spk_rotation_ops, &spk_rotation, 0644);
 MODULE_PARM_DESC(spk_rotation, "speaker slot matrix rotation in degrees (0/90/180/270)");
 
+static bool q6apm_dp_link_ready(struct q6apm_lpass_dai_data *data)
+{
+	struct snd_soc_jack *jack = data->dp_jack;
+
+	return !jack || (READ_ONCE(jack->status) & SND_JACK_AVOUT);
+}
+
 static void q6apm_lpass_dai_shutdown(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
 {
 	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
 	int rc;
+
+	/*
+	 * Stopping the DP endpoint without the link clocks can leave ADSP
+	 * unable to start the next graph. Keep only this backend until
+	 * prepare can tear it down against a live link.
+	 */
+	if (dai->id == DISPLAY_PORT_RX_0 && dai_data->graph[dai->id] &&
+	    !q6apm_dp_link_ready(dai_data)) {
+		dai_data->dp_close_pending = true;
+		return;
+	}
+
+	if (dai->id == DISPLAY_PORT_RX_0)
+		dai_data->dp_close_pending = false;
 
 	if (dai_data->is_port_started[dai->id] && dai_data->graph[dai->id]) {
 		rc = q6apm_graph_stop(dai_data->graph[dai->id]);
@@ -278,6 +307,10 @@ MODULE_PARM_DESC(be_graph_id, "graph-info id for backend DAIs (-1 = DAI index)")
 
 static int q6apm_lpass_dai_graph_id(struct snd_soc_dai *dai)
 {
+	/* DP uses its own backend graph, independent of the speaker override. */
+	if (dai->id == DISPLAY_PORT_RX_0)
+		return dai->id;
+
 	return be_graph_id >= 0 ? be_graph_id : dai->id;
 }
 
@@ -417,6 +450,10 @@ static int q6apm_lpass_dai_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		if (dai->id == DISPLAY_PORT_RX_0 &&
+		    atomic_read(&dai_data->dp_needs_prepare))
+			return -EPIPE;
+
 		if (!dai_data->is_port_started[dai->id]) {
 			if ((be_start_mode == 0 || be_start_mode == 3) &&
 			    dai_data->graph[dai->id] &&
@@ -457,6 +494,20 @@ static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct s
 
 	dev_dbg(dai->dev, "port %d: prepare stream %d graph %p\n", dai->id,
 		substream->stream, dai_data->graph[dai->id]);
+
+	if (dai->id == DISPLAY_PORT_RX_0 && dai_data->dp_jack) {
+		/* Consume the old unplug event before touching new link state. */
+		if (!q6apm_dp_link_ready(dai_data))
+			return -ENODEV;
+		atomic_xchg(&dai_data->dp_needs_prepare, 0);
+		if (!q6apm_dp_link_ready(dai_data)) {
+			atomic_set(&dai_data->dp_needs_prepare, 1);
+			return -ENODEV;
+		}
+
+		if (dai_data->dp_close_pending)
+			q6apm_lpass_dai_shutdown(substream, dai);
+	}
 
 	if (dai_data->is_port_started[dai->id]) {
 		q6apm_graph_stop(dai_data->graph[dai->id]);
@@ -791,8 +842,77 @@ static const struct snd_soc_dai_ops q6tdm_ops = {
 	.trigger	= q6apm_lpass_dai_trigger,
 };
 
+static void q6apm_dp_recover(struct work_struct *work)
+{
+	struct q6apm_lpass_dai_data *data =
+		container_of(work, struct q6apm_lpass_dai_data, dp_recover_work);
+	struct snd_soc_pcm_runtime *be = data->dp_rtd;
+	struct snd_soc_dpcm *dpcm;
+
+	/* Serialize against FE close and prepare, which can replace the old stream. */
+	snd_soc_dpcm_mutex_lock(be);
+	if (q6apm_dp_link_ready(data) && atomic_read(&data->dp_needs_prepare)) {
+		for_each_dpcm_fe(be, SNDRV_PCM_STREAM_PLAYBACK, dpcm) {
+			struct snd_pcm_substream *substream;
+
+			substream = snd_soc_dpcm_get_substream(dpcm->fe,
+							     SNDRV_PCM_STREAM_PLAYBACK);
+			if (substream)
+				snd_pcm_stop_xrun(substream);
+		}
+	}
+	snd_soc_dpcm_mutex_unlock(be);
+}
+
+static int q6apm_dp_jack_event(struct notifier_block *notifier,
+			     unsigned long status, void *unused)
+{
+	struct q6apm_lpass_dai_data *data =
+		container_of(notifier, struct q6apm_lpass_dai_data, dp_notifier);
+
+	if (!(status & SND_JACK_AVOUT))
+		atomic_set(&data->dp_needs_prepare, 1);
+	else if (atomic_read(&data->dp_needs_prepare))
+		schedule_work(&data->dp_recover_work);
+
+	return NOTIFY_OK;
+}
+
+static int q6apm_lpass_set_jack(struct snd_soc_component *component,
+			       struct snd_soc_jack *jack, void *data)
+{
+	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(component->dev);
+	struct snd_soc_pcm_runtime *rtd = data;
+
+	if (jack) {
+		if (!rtd || dai_data->dp_jack)
+			return -EINVAL;
+
+		dai_data->dp_jack = jack;
+		dai_data->dp_rtd = rtd;
+		dai_data->dp_notifier.notifier_call = q6apm_dp_jack_event;
+		INIT_WORK(&dai_data->dp_recover_work, q6apm_dp_recover);
+		snd_soc_jack_notifier_register(jack, &dai_data->dp_notifier);
+	} else if (dai_data->dp_jack) {
+		snd_soc_jack_notifier_unregister(dai_data->dp_jack, &dai_data->dp_notifier);
+		cancel_work_sync(&dai_data->dp_recover_work);
+
+		rtd = dai_data->dp_rtd;
+		snd_soc_dpcm_mutex_lock(rtd);
+		dai_data->dp_jack = NULL;
+		atomic_set(&dai_data->dp_needs_prepare, 0);
+		if (dai_data->dp_close_pending)
+			q6apm_lpass_dai_shutdown(NULL, snd_soc_rtd_to_cpu(rtd, 0));
+		dai_data->dp_rtd = NULL;
+		snd_soc_dpcm_mutex_unlock(rtd);
+	}
+
+	return 0;
+}
+
 static const struct snd_soc_component_driver q6apm_lpass_dai_component = {
 	.name = "q6apm-be-dai-component",
+	.set_jack = q6apm_lpass_set_jack,
 	.of_xlate_dai_name = q6dsp_audio_ports_of_xlate_dai_name,
 	.be_pcm_base = AUDIOREACH_BE_PCM_BASE,
 	.use_dai_pcm_id = true,
