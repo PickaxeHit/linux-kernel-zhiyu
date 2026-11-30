@@ -179,8 +179,11 @@ unsigned long get_capacity_ref_freq(struct cpufreq_policy *policy)
 {
 	unsigned int freq = arch_scale_freq_ref(policy->cpu);
 
-	if (freq)
+	if (freq) {
+		if (policy->boost_enabled && policy->max > freq)
+			return min(policy->cpuinfo.max_freq, policy->max);
 		return freq;
+	}
 
 	if (arch_scale_freq_invariant())
 		return policy->cpuinfo.max_freq;
