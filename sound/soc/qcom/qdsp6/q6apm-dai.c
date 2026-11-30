@@ -235,16 +235,7 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
 	cfg.direction = substream->stream;
 	cfg.sample_rate = runtime->rate;
 	cfg.num_channels = runtime->channels;
-	/*
-	 * The speaker path is 32-bit end to end (Android resource manager:
-	 * TDM-LPAIF-RX-SECONDARY, bit_width 32, S24_LE payload).  A S16_LE
-	 * userspace format would otherwise hand the DSP's PCM decoder a
-	 * 16-bit width, which it rejects outright.
-	 */
-	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
-		cfg.bit_width = 32;
-	else
-		cfg.bit_width = prtd->bits_per_sample;
+	cfg.bit_width = prtd->bits_per_sample;
 	cfg.fmt = SND_AUDIOCODEC_PCM;
 	audioreach_set_default_channel_mapping(cfg.channel_map, runtime->channels);
 	if (prtd->state) {
@@ -253,6 +244,7 @@ static int q6apm_dai_prepare(struct snd_soc_component *component,
 		q6apm_free_fragments(prtd->graph, substream->stream);
 	}
 
+	prtd->queue_ptr = 0;
 	prtd->last_pos_index = 0;
 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
 	if (q6apm_is_graph_in_push_pull_mode(prtd->graph)) {
