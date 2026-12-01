@@ -451,7 +451,9 @@ static int q6apm_lpass_dai_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
 		if (dai->id == DISPLAY_PORT_RX_0 &&
-		    atomic_read(&dai_data->dp_needs_prepare))
+		    (!q6apm_dp_link_ready(dai_data) ||
+		     atomic_read(&dai_data->dp_needs_prepare) ||
+		     !dai_data->graph[dai->id]))
 			return -EPIPE;
 
 		if (!dai_data->is_port_started[dai->id]) {
@@ -496,14 +498,15 @@ static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct s
 		substream->stream, dai_data->graph[dai->id]);
 
 	if (dai->id == DISPLAY_PORT_RX_0 && dai_data->dp_jack) {
-		/* Consume the old unplug event before touching new link state. */
+		/*
+		 * ACP prepares the PCM when probing an unplugged connector.
+		 * Require a new prepare before starting this backend.
+		 */
 		if (!q6apm_dp_link_ready(dai_data))
-			return -ENODEV;
+			goto dp_wait_for_link;
 		atomic_xchg(&dai_data->dp_needs_prepare, 0);
-		if (!q6apm_dp_link_ready(dai_data)) {
-			atomic_set(&dai_data->dp_needs_prepare, 1);
-			return -ENODEV;
-		}
+		if (!q6apm_dp_link_ready(dai_data))
+			goto dp_wait_for_link;
 
 		if (dai_data->dp_close_pending)
 			q6apm_lpass_dai_shutdown(substream, dai);
@@ -675,6 +678,10 @@ err:
 		dai_data->graph[dai->id] = NULL;
 	}
 	return rc;
+
+dp_wait_for_link:
+	atomic_set(&dai_data->dp_needs_prepare, 1);
+	return 0;
 }
 
 static int q6apm_lpass_dai_startup(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
