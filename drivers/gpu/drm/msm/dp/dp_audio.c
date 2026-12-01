@@ -311,8 +311,9 @@ int msm_dp_audio_prepare(struct drm_bridge *bridge,
 		return PTR_ERR(audio);
 
 	guard(mutex)(&audio->lock);
+	/* A PCM capability probe must not program an inactive link. */
 	if (!audio->link_ready)
-		return -ENODEV;
+		return 0;
 
 	audio->channels = params->channels;
 	msm_dp_audio_setup_sdp(audio);
