@@ -7,6 +7,12 @@
 struct firmware;
 struct regmap;
 
+#define NVT_HOST_CMD	0x130950
+#define NVT_FW_STATE	0x130960
+
+int nvt_thp_set_charger(struct regmap *map, bool online);
+int nvt_thp_enter_sleep(struct regmap *map);
+
 struct nvt_thp_partition {
 	u32 offset;
 	u32 address;

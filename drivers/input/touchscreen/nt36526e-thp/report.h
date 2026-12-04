@@ -7,6 +7,7 @@
 #define NVT_TOUCH_SLOTS		10
 #define NVT_POINT_SIZE		6
 #define NVT_REPORT_CHECKSUM	64
+#define NVT_RECOVERY_FRAMES	11
 
 static inline bool nvt_report_checksum_valid(const u8 *report)
 {
@@ -29,6 +30,29 @@ static inline int nvt_touch_slot(u8 header)
 		return -1;
 
 	return id - 1;
+}
+
+/* Firmware watchdog markers from the stock nvt_ts_work_func(). */
+static inline bool nvt_report_has_recovery_marker(const u8 *report)
+{
+	int i;
+
+	for (i = 0; i < NVT_POINT_SIZE; i++)
+		if (report[i] != 0xfd && report[i] != 0xfe)
+			return false;
+
+	return true;
+}
+
+static inline bool nvt_report_has_handshake(const u8 *report)
+{
+	int i;
+
+	for (i = 0; i < NVT_POINT_SIZE; i++)
+		if (report[i] != 0x77)
+			return false;
+
+	return true;
 }
 
 #endif
