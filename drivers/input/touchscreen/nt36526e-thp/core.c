@@ -43,20 +43,11 @@ MODULE_PARM_DESC(reinit_on_wake, "Reconfigure the touch controller after a panel
 static int rot = 3;
 static int mt = 1;
 module_param(mt, int, 0644);
-/*
- * The keep-awake command shares the report channel with touch data and
- * there is no lock between this work and the IRQ handler, so a command
- * response could be parsed as a permanently pressed finger (phantom
- * touch, IRQ storm, dead touchscreen).  Disabled by default; set it from
- * the module parameter only if the controller turns out to need it.
- */
-static uint keepawake_ms;
 static int dbg;
 /* dump the first N raw reports (pen protocol discovery) */
 static int dump_frames;
 module_param(dump_frames, int, 0644);
 module_param(dbg, int, 0644);
-module_param(keepawake_ms, uint, 0644);
 MODULE_PARM_DESC(mt, "Report as a real MT touchscreen instead of an absolute pointer");
 module_param(rot, int, 0644);
 MODULE_PARM_DESC(rot, "Axis transform: 0=transpose 1=cw 2=transpose+180 3=ccw");
@@ -93,7 +84,7 @@ struct nvt_thp {
 	struct miscdevice misc;
 	struct drm_panel_follower follower;
 	struct kref ref;
-	struct mutex lifecycle_lock; /* Serializes open, close, removal and PM. */
+	struct mutex lifecycle_lock; /* Serializes sleep, firmware and charger SPI I/O. */
 	struct mutex read_lock; /* Keeps the FIFO single-consumer across shared fds. */
 	wait_queue_head_t wait;
 	struct kfifo fifo;
@@ -111,7 +102,13 @@ struct nvt_thp {
 	u8 last_pressure;
 	bool pressed;
 	struct delayed_work wd;
-	struct delayed_work ka;
+	struct notifier_block supply_notifier;
+	unsigned long retry_after;
+	unsigned int recovery_frames;
+	bool recovery_pending;
+	bool supply_registered;
+	bool initial_boot;
+	int charger_online;
 	int diag_n;
 };
 
@@ -535,7 +532,20 @@ static irqreturn_t nvt_irq(int irq, void *data)
 			dev_dbg(&nvt->spi->dev, "frame %*ph\n", 80, rep);
 		}
 	}
-	if (READ_ONCE(nvt->panel_off) || !nvt_report_checksum_valid(rep))
+	if (READ_ONCE(nvt->panel_off))
+		return IRQ_HANDLED;
+
+	if (nvt_report_has_recovery_marker(rep)) {
+		if (nvt->recovery_frames < NVT_RECOVERY_FRAMES &&
+		    ++nvt->recovery_frames == NVT_RECOVERY_FRAMES) {
+			WRITE_ONCE(nvt->recovery_pending, true);
+			mod_delayed_work(system_dfl_wq, &nvt->wd, 0);
+		}
+		return IRQ_HANDLED;
+	}
+
+	nvt->recovery_frames = 0;
+	if (nvt_report_has_handshake(rep) || !nvt_report_checksum_valid(rep))
 		return IRQ_HANDLED;
 
 	nvt_report_touch(nvt, rep);
@@ -545,118 +555,133 @@ static irqreturn_t nvt_irq(int irq, void *data)
 
 static void nvt_stop_irq(struct nvt_thp *nvt)
 {
-	/* Keep the IRQ armed: the input device relies on it without a reader. */
+	lockdep_assert_held(&nvt->lifecycle_lock);
+	if (test_and_clear_bit(NVT_IRQ_ENABLED, &nvt->flags))
+		disable_irq(nvt->spi->irq);
 }
 
-/* Caller holds lifecycle_lock, with the IRQ stopped. */
+static void nvt_enable_irq(struct nvt_thp *nvt)
+{
+	lockdep_assert_held(&nvt->lifecycle_lock);
+	if (!READ_ONCE(nvt->panel_off) && !nvt->suspended && nvt->running &&
+	    !test_and_set_bit(NVT_IRQ_ENABLED, &nvt->flags))
+		enable_irq(nvt->spi->irq);
+}
+
+static void nvt_sync_charger(struct nvt_thp *nvt)
+{
+	int online, ret;
+
+	lockdep_assert_held(&nvt->lifecycle_lock);
+	online = power_supply_is_system_supplied();
+	if (online < 0)
+		return;
+	online = !!online;
+	if (online == nvt->charger_online || READ_ONCE(nvt->panel_off))
+		return;
+
+	nvt_stop_irq(nvt);
+	ret = nvt_thp_set_charger(nvt->map, online);
+	if (ret) {
+		dev_warn_ratelimited(&nvt->spi->dev, "charger mode %d failed: %d\n",
+				     online, ret);
+		return;
+	}
+	nvt->charger_online = online;
+	dev_info(&nvt->spi->dev, "charger mode %s (0x%02x)\n",
+		 online ? "external power" : "battery", online ? 0x53 : 0x51);
+}
+
+static int nvt_supply_changed(struct notifier_block *nb, unsigned long event,
+			      void *data)
+{
+	struct nvt_thp *nvt = container_of(nb, struct nvt_thp, supply_notifier);
+	struct power_supply *supply = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED && supply->desc->type != POWER_SUPPLY_TYPE_BATTERY &&
+	    !READ_ONCE(nvt->dead) && !READ_ONCE(nvt->panel_off) &&
+	    !READ_ONCE(nvt->suspended))
+		mod_delayed_work(system_dfl_wq, &nvt->wd, 0);
+
+	return NOTIFY_OK;
+}
+
 static int nvt_start_stream(struct nvt_thp *nvt)
 {
 	const struct firmware *firmware;
 	struct nvt_thp_command_status last;
 	struct nvt_thp_firmware image;
-	s64 first_frame_ms;
 	u16 payload_length;
 	int ret;
 
 	lockdep_assert_held(&nvt->lifecycle_lock);
-	WRITE_ONCE(nvt->error, 0);
-	if (READ_ONCE(nvt->running)) {
-		/* Firmware already booted at probe for the input device. */
-		if (test_and_set_bit(NVT_IRQ_ENABLED, &nvt->flags) == 0)
-			enable_irq(nvt->spi->irq);
+	if (READ_ONCE(nvt->panel_off) || nvt->suspended || nvt->dead)
 		return 0;
-	}
-	ret = request_firmware(&firmware, nvt->firmware_name, &nvt->spi->dev);
+	if (nvt->running)
+		return 0;
+
+	nvt_stop_irq(nvt);
+	WRITE_ONCE(nvt->error, 0);
+	ret = request_firmware_direct(&firmware, nvt->firmware_name, &nvt->spi->dev);
 	if (ret)
 		return ret;
 	ret = nvt_thp_parse_firmware(firmware->data, firmware->size, &image);
 	if (!ret) {
-		ret = nvt_thp_boot_firmware_reinit(nvt->map, firmware, &image,
-						   &payload_length);
+		if (nvt->initial_boot)
+			ret = nvt_thp_boot_firmware(nvt->map, firmware, &image, &payload_length);
+		else
+			ret = nvt_thp_boot_firmware_reinit(nvt->map, firmware, &image, &payload_length);
+		nvt->initial_boot = false;
 		nvt_thp_free_firmware(&image);
 	}
 	release_firmware(firmware);
 	if (ret)
 		return ret;
-	/* IRQ packets must fit one transaction; do not split a changing frame. */
-	if (payload_length < 64 || payload_length > nvt->max_read - (NVT_FRAME_PREFIX - 1)) {
-		ret = -EMSGSIZE;
-		return ret;
-	}
+	if (payload_length < 64 || payload_length > nvt->max_read - (NVT_FRAME_PREFIX - 1))
+		return -EMSGSIZE;
+
 	nvt->frame_length = NVT_FRAME_PREFIX + payload_length;
 	WRITE_ONCE(nvt->epoch, true);
-	WRITE_ONCE(nvt->running, true);
-	if (test_and_set_bit(NVT_IRQ_ENABLED, &nvt->flags) == 0)
-		enable_irq(nvt->spi->irq);
-	/*
-	 * No first-frame wait: this panel runs the standard Novatek report
-	 * format, so the THP handshake never completes (the IRQ path does not
-	 * clear nvt->epoch) and waiting for it only added a fixed 500 ms to
-	 * every re-init, which is what made the touch come back late after a
-	 * blank.  Downstream sends the host commands straight after the boot as
-	 * well.
-	 */
-	first_frame_ms = 0;
-	ret = nvt_thp_apply_host_commands(nvt->map, &last);
-	if (ret) {
-		dev_warn(&nvt->spi->dev,
-			 "THP host command BF %02x failed: %d (ignored)\n",
-			 last.sub_command, ret);
-		ret = 0;
+	nvt->charger_online = -1;
+	nvt->recovery_frames = 0;
+	WRITE_ONCE(nvt->recovery_pending, false);
+	nvt->retry_after = jiffies + 2 * HZ;
+	if (!READ_ONCE(nvt->panel_off)) {
+		ret = nvt_thp_apply_host_commands(nvt->map, &last);
+		if (ret)
+			dev_warn(&nvt->spi->dev, "host command %02x failed: %d\n",
+				 last.sub_command, ret);
+		nvt_sync_charger(nvt);
 	}
-	ret = READ_ONCE(nvt->error);
-	if (ret)
-		goto stop;
-	dev_dbg(&nvt->spi->dev,
-		 "THP first frame after %lld ms; vendor restore command sequence replayed\n",
-		 first_frame_ms);
-	dev_dbg(&nvt->spi->dev, "THP stream ready, payload %u bytes\n", payload_length);
+	WRITE_ONCE(nvt->running, true);
+	nvt_enable_irq(nvt);
 	return 0;
-stop:
-	nvt_stop_irq(nvt);
-	return ret;
 }
 
 static int nvt_panel_disabling(struct drm_panel_follower *follower)
 {
 	struct nvt_thp *nvt = container_of(follower, struct nvt_thp, follower);
+	int ret;
 
-	/*
-	 * Called from the DRM commit thread: never take lifecycle_lock here, the
-	 * watchdog may hold it for the whole firmware upload (~150 ms) and the
-	 * commit would stall, which is visible as a display init hiccup.
-	 */
-	if (!READ_ONCE(nvt->panel_off)) {
-		WRITE_ONCE(nvt->panel_off, true);
-		synchronize_irq(nvt->spi->irq);
-		nvt_release_inputs(nvt);
-	}
-	return 0;
-}
+	if (READ_ONCE(nvt->panel_off))
+		return 0;
 
-static int nvt_panel_prepared(struct drm_panel_follower *follower)
-{
-	struct nvt_thp *nvt = container_of(follower, struct nvt_thp, follower);
-
-	/*
-	 * The panel has just been powered up and re-initialised, and the reset
-	 * line it shares with the touch controller released.  The controller
-	 * therefore has to be configured again; mark it here so the re-init in
-	 * nvt_watchdog cannot race with the panel bring-up.
-	 */
+	/* Block new reads before waiting for any in-flight firmware SPI I/O. */
+	WRITE_ONCE(nvt->panel_off, true);
+	mutex_lock(&nvt->lifecycle_lock);
+	nvt_stop_irq(nvt);
+	nvt_release_inputs(nvt);
 	if (reinit_on_wake) {
+		if (nvt->running && !nvt->suspended && !nvt->dead) {
+			ret = nvt_thp_enter_sleep(nvt->map);
+			if (ret)
+				dev_warn(&nvt->spi->dev, "touch sleep command failed: %d\n", ret);
+			else
+				msleep(50);
+		}
 		WRITE_ONCE(nvt->running, false);
-		/* The panel is coming up: drop the "panel off" guard. */
-		WRITE_ONCE(nvt->panel_off, false);
-		/*
-		 * Start reconfiguring now instead of after drm_panel_enable():
-		 * the firmware upload (~150 ms) then overlaps the display
-		 * bring-up, and nvt_watchdog retries every 100 ms until the
-		 * controller accepts it.  Only queues work, never blocks the
-		 * commit.
-		 */
-		mod_delayed_work(system_wq, &nvt->wd, 0);
 	}
+	mutex_unlock(&nvt->lifecycle_lock);
 	return 0;
 }
 
@@ -664,44 +689,22 @@ static int nvt_panel_enabled(struct drm_panel_follower *follower)
 {
 	struct nvt_thp *nvt = container_of(follower, struct nvt_thp, follower);
 
-	/*
-	 * This runs in the DRM commit thread.  Never take lifecycle_lock and
-	 * never download firmware here: the upload takes ~150 ms and would stall
-	 * the modeset (visible as a display init hiccup).  nvt_panel_prepared()
-	 * already queued the reconfiguration, nvt_watchdog() performs it in a
-	 * workqueue.
-	 */
-	if (READ_ONCE(nvt->dead))
-		return 0;
-	WRITE_ONCE(nvt->error, 0);
-	WRITE_ONCE(nvt->panel_off, false);
-	/* Preserve queued bytes, including any partially read NTP1 record. */
-	wake_up_interruptible(&nvt->wait);
-	return 0;
-}
-
-static int nvt_panel_unpreparing(struct drm_panel_follower *follower)
-{
-	struct nvt_thp *nvt = container_of(follower, struct nvt_thp, follower);
-
-
-	/* Commit thread context: atomics only, see nvt_panel_disabling(). */
-	if (!READ_ONCE(nvt->panel_off)) {
-		WRITE_ONCE(nvt->panel_off, true);
-		synchronize_irq(nvt->spi->irq);
-		nvt_release_inputs(nvt);
+	mutex_lock(&nvt->lifecycle_lock);
+	if (!nvt->dead) {
+		WRITE_ONCE(nvt->error, 0);
+		WRITE_ONCE(nvt->panel_off, false);
+		mod_delayed_work(system_dfl_wq, &nvt->wd, 0);
+		wake_up_interruptible(&nvt->wait);
 	}
-	if (reinit_on_wake)
-		WRITE_ONCE(nvt->running, false);
+	mutex_unlock(&nvt->lifecycle_lock);
 	return 0;
 }
 
 static const struct drm_panel_follower_funcs nvt_panel_follower_funcs = {
 	/* TDDI scanning needs the display timing, not just panel power. */
-	.panel_prepared = nvt_panel_prepared,
 	.panel_enabled = nvt_panel_enabled,
 	.panel_disabling = nvt_panel_disabling,
-	.panel_unpreparing = nvt_panel_unpreparing,
+	.panel_unpreparing = nvt_panel_disabling,
 };
 
 static int nvt_open(struct inode *inode, struct file *file)
@@ -725,7 +728,7 @@ static int nvt_open(struct inode *inode, struct file *file)
 	kfifo_reset(&nvt->fifo);
 	WRITE_ONCE(nvt->error, 0);
 	/* udev may open the stream before the panel has been enabled. */
-	if (!nvt->panel_off) {
+	if (!READ_ONCE(nvt->panel_off)) {
 		ret = nvt_start_stream(nvt);
 		if (ret) {
 			dev_err(&nvt->spi->dev, "THP stream start failed: %d\n", ret);
@@ -746,8 +749,6 @@ static int nvt_release(struct inode *inode, struct file *file)
 	struct nvt_thp *nvt = file->private_data;
 
 	mutex_lock(&nvt->lifecycle_lock);
-	if (!nvt->dead)
-		nvt_stop_irq(nvt);
 	nvt->opened = false;
 	mutex_unlock(&nvt->lifecycle_lock);
 	nvt_put(nvt);
@@ -818,108 +819,49 @@ static const struct file_operations nvt_fops = {
 	.poll = nvt_poll,
 };
 
-/*
- * The panel and the touch sensor share one TDDI die: a display mode change or
- * a panel reset also resets the touch firmware.  Re-download it when the
- * boot state stops reporting 0xa0..0xaf.
- */
-/* Vendor repeats host commands 0x51/0x53 after boot. */
-static int nvt_cmd51_53(struct nvt_thp *nvt)
-{
-	u8 c, st[2];
-	int i, ok = 0;
-
-	for (c = 0; c < 2; c++) {
-		u8 cmd = c ? 0x53 : 0x51;
-
-		if (regmap_bulk_write(nvt->map, 0x130950, &cmd, 1))
-			continue;
-		for (i = 0; i < 20; i++) {
-			usleep_range(500, 800);
-			if (!regmap_bulk_read(nvt->map, 0x130950, st, 2) && st[0] == 0) {
-				ok++;
-				break;
-			}
-		}
-	}
-	return ok;
-}
-
-static void nvt_keepawake_work(struct work_struct *work)
-{
-	struct nvt_thp *nvt = container_of(work, struct nvt_thp, ka.work);
-
-	if (READ_ONCE(nvt->running) && keepawake_ms)
-		nvt_cmd51_53(nvt);
-	schedule_delayed_work(&nvt->ka, msecs_to_jiffies(keepawake_ms));
-}
-
 static void nvt_watchdog(struct work_struct *work)
 {
 	struct nvt_thp *nvt = container_of(work, struct nvt_thp, wd.work);
-	u8 st[6];
+	unsigned long next = msecs_to_jiffies(3000);
+	unsigned int state;
 	int ret;
 
-	if (READ_ONCE(nvt->dead))
-		return;
+	mutex_lock(&nvt->lifecycle_lock);
+	if (nvt->dead || READ_ONCE(nvt->panel_off) || nvt->suspended)
+		goto unlock;
 
-	if (READ_ONCE(nvt->panel_off)) {
-		/*
-		 * The panel is off, so the controller is off with it: there is
-		 * nothing to repair until panel_enabled() runs again.  Do not
-		 * poke the bus while the display is powering down/up.
-		 */
-		schedule_delayed_work(&nvt->wd, msecs_to_jiffies(3000));
-		return;
-	}
+	if (nvt->running) {
+		if (READ_ONCE(nvt->recovery_pending)) {
+			unsigned long now = jiffies;
 
-	if (READ_ONCE(nvt->running)) {
-		if (!regmap_bulk_read(nvt->map, 0x130960, st, sizeof(st)) &&
-		    st[0] >= 0xa0 && st[0] <= 0xaf) {
-			schedule_delayed_work(&nvt->wd, msecs_to_jiffies(3000));
-			return;
+			if (time_before(now, nvt->retry_after)) {
+				next = nvt->retry_after - now;
+				goto again;
+			}
+			dev_warn_ratelimited(&nvt->spi->dev, "touch firmware watchdog pattern\n");
+		} else if (!regmap_read(nvt->map, NVT_FW_STATE, &state) &&
+			   state >= 0xa0 && state <= 0xaf) {
+			nvt_sync_charger(nvt);
+			nvt_enable_irq(nvt);
+			goto again;
 		}
-		dev_dbg(&nvt->spi->dev, "touch fw lost (state %02x), re-downloading\n",
-			 st[0]);
+
+		nvt_stop_irq(nvt);
+		nvt_release_inputs(nvt);
 		WRITE_ONCE(nvt->running, false);
 	}
 
-	/*
-	 * Reconfigure the controller exactly like the probe path: firmware
-	 * download, command replay, and wait for the first valid frame.  The
-	 * first-frame wait matters because the TDDI part only starts reporting
-	 * once the display timing is running; a boot that "succeeds" without it
-	 * leaves the controller silent.
-	 */
-	mutex_lock(&nvt->lifecycle_lock);
 	ret = nvt_start_stream(nvt);
-	mutex_unlock(&nvt->lifecycle_lock);
-
-	if (ret)
-		dev_warn(&nvt->spi->dev, "touch re-init failed: %d, retrying\n", ret);
-
-	/*
-	 * The download can "succeed" on a controller that does not scan (it only
-	 * reports once the display timing is running).  Clear running again so
-	 * the next 100 ms tick retries instead of waiting for the 3 s watchdog.
-	 */
-	if (!ret) {
-		u8 st[6];
-
-		if (regmap_bulk_read(nvt->map, 0x130960, st, sizeof(st)) ||
-		    st[0] < 0xa0 || st[0] > 0xaf) {
-			dev_warn(&nvt->spi->dev,
-				 "touch state %02x after re-init, retrying\n", st[0]);
-			WRITE_ONCE(nvt->running, false);
-		}
+	if (ret) {
+		dev_warn_ratelimited(&nvt->spi->dev, "touch re-init failed: %d, retrying\n", ret);
+		next = msecs_to_jiffies(300);
 	}
 
-	/*
-	 * Retry quickly until the controller is back: the first attempt after a
-	 * panel power cycle can arrive before the display timing is stable.
-	 */
-	schedule_delayed_work(&nvt->wd,
-			      msecs_to_jiffies(READ_ONCE(nvt->running) ? 3000 : 100));
+again:
+	if (!READ_ONCE(nvt->panel_off))
+		queue_delayed_work(system_dfl_wq, &nvt->wd, next);
+unlock:
+	mutex_unlock(&nvt->lifecycle_lock);
 }
 
 static int nvt_probe(struct spi_device *spi)
@@ -986,35 +928,10 @@ static int nvt_probe(struct spi_device *spi)
 	if (ret)
 		return ret;
 	spi_set_drvdata(spi, nvt);
-	if (drm_is_panel_follower(&spi->dev)) {
-		nvt->panel_off = true;
-		nvt->follower.funcs = &nvt_panel_follower_funcs;
-		ret = devm_drm_panel_add_follower(&spi->dev, &nvt->follower);
-		if (ret)
-			return dev_err_probe(&spi->dev, ret, "Failed to follow panel\n");
-	}
-	/* Boot the firmware and arm the IRQ at probe so touch works standalone. */
-	{
-		const struct firmware *fw;
-		struct nvt_thp_firmware image;
-		u16 payload_length;
-
-		if (!request_firmware(&fw, nvt->firmware_name, &spi->dev)) {
-			if (!nvt_thp_parse_firmware(fw->data, fw->size, &image)) {
-				if (!nvt_thp_boot_firmware(nvt->map, fw, &image, &payload_length)) {
-					WRITE_ONCE(nvt->running, true);
-					set_bit(NVT_IRQ_ENABLED, &nvt->flags);
-					enable_irq(spi->irq);
-				}
-				nvt_thp_free_firmware(&image);
-			}
-			release_firmware(fw);
-		}
-	}
+	nvt->panel_off = drm_is_panel_follower(&spi->dev);
+	nvt->initial_boot = true;
+	nvt->charger_online = -1;
 	INIT_DELAYED_WORK(&nvt->wd, nvt_watchdog);
-	INIT_DELAYED_WORK(&nvt->ka, nvt_keepawake_work);
-	if (keepawake_ms)
-		schedule_delayed_work(&nvt->ka, msecs_to_jiffies(keepawake_ms));
 	nvt->input = devm_input_allocate_device(&spi->dev);
 	if (!nvt->input)
 		return -ENOMEM;
@@ -1091,51 +1008,62 @@ static int nvt_probe(struct spi_device *spi)
 			nvt->pen_battery = NULL;
 		}
 	}
-	/*
-	 * The firmware was booted above, so apply the restore sequence now too.
-	 * Otherwise a boot that never goes through a panel cycle keeps the
-	 * firmware's default pen state (0x7b 00) and the pen packet never
-	 * appears until the first blank/unblank.
-	 */
-	if (READ_ONCE(nvt->running)) {
-		struct nvt_thp_command_status last;
-
-		if (nvt_thp_apply_host_commands(nvt->map, &last))
-			dev_warn(&spi->dev,
-				 "THP host command %02x failed at probe: %d\n",
-				 last.sub_command, last.status);
-	}
-	schedule_delayed_work(&nvt->wd, msecs_to_jiffies(3000));
 	nvt->misc.minor = MISC_DYNAMIC_MINOR;
 	nvt->misc.fops = &nvt_fops;
 	nvt->misc.parent = &spi->dev;
 	nvt->misc.mode = 0600;
-	return misc_register(&nvt->misc);
+	ret = misc_register(&nvt->misc);
+	if (ret)
+		return ret;
+
+	nvt->supply_notifier.notifier_call = nvt_supply_changed;
+	ret = power_supply_reg_notifier(&nvt->supply_notifier);
+	if (ret)
+		dev_warn(&spi->dev, "failed to watch external power: %d\n", ret);
+	else
+		nvt->supply_registered = true;
+
+	if (drm_is_panel_follower(&spi->dev)) {
+		nvt->follower.funcs = &nvt_panel_follower_funcs;
+		ret = devm_drm_panel_add_follower(&spi->dev, &nvt->follower);
+		if (ret) {
+			if (nvt->supply_registered)
+				power_supply_unreg_notifier(&nvt->supply_notifier);
+			misc_deregister(&nvt->misc);
+			return dev_err_probe(&spi->dev, ret, "Failed to follow panel\n");
+		}
+	} else {
+		mod_delayed_work(system_dfl_wq, &nvt->wd, 0);
+	}
+	return 0;
+}
+
+static void nvt_quiesce(struct nvt_thp *nvt)
+{
+	mutex_lock(&nvt->lifecycle_lock);
+	WRITE_ONCE(nvt->dead, true);
+	nvt_stop_irq(nvt);
+	wake_up_interruptible(&nvt->wait);
+	mutex_unlock(&nvt->lifecycle_lock);
+
+	if (nvt->supply_registered) {
+		power_supply_unreg_notifier(&nvt->supply_notifier);
+		nvt->supply_registered = false;
+	}
+	cancel_delayed_work_sync(&nvt->wd);
 }
 
 static void nvt_remove(struct spi_device *spi)
 {
 	struct nvt_thp *nvt = spi_get_drvdata(spi);
 
-	/* Do not hold lifecycle_lock while misc_open may be waiting for it. */
 	misc_deregister(&nvt->misc);
-	cancel_delayed_work_sync(&nvt->wd);
-	mutex_lock(&nvt->lifecycle_lock);
-	WRITE_ONCE(nvt->dead, true);
-	nvt_stop_irq(nvt);
-	wake_up_interruptible(&nvt->wait);
-	mutex_unlock(&nvt->lifecycle_lock);
+	nvt_quiesce(nvt);
 }
 
 static void nvt_shutdown(struct spi_device *spi)
 {
-	struct nvt_thp *nvt = spi_get_drvdata(spi);
-
-	mutex_lock(&nvt->lifecycle_lock);
-	WRITE_ONCE(nvt->dead, true);
-	nvt_stop_irq(nvt);
-	wake_up_interruptible(&nvt->wait);
-	mutex_unlock(&nvt->lifecycle_lock);
+	nvt_quiesce(spi_get_drvdata(spi));
 }
 
 static const struct of_device_id nvt_of_match[] = {
@@ -1157,8 +1085,11 @@ static int nvt_suspend(struct device *dev)
 
 	mutex_lock(&nvt->lifecycle_lock);
 	ret = nvt->opened ? -EBUSY : 0;
-	if (!ret)
-		nvt->suspended = true;
+	if (!ret) {
+		WRITE_ONCE(nvt->suspended, true);
+		nvt_stop_irq(nvt);
+		nvt_release_inputs(nvt);
+	}
 	mutex_unlock(&nvt->lifecycle_lock);
 	return ret;
 }
@@ -1168,7 +1099,9 @@ static int nvt_resume(struct device *dev)
 	struct nvt_thp *nvt = dev_get_drvdata(dev);
 
 	mutex_lock(&nvt->lifecycle_lock);
-	nvt->suspended = false;
+	WRITE_ONCE(nvt->suspended, false);
+	if (!nvt->dead && !READ_ONCE(nvt->panel_off))
+		mod_delayed_work(system_dfl_wq, &nvt->wd, 0);
 	mutex_unlock(&nvt->lifecycle_lock);
 	return 0;
 }

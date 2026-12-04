@@ -20,7 +20,6 @@
 #define NVT_ADDRESS_MAX		0x7fffff
 #define NVT_AUTO_COPY		0x1fc825
 #define NVT_WRITE_CHUNK		0x3c00
-#define NVT_FW_STATE		0x130960
 #define NVT_FWINFO		0x130978
 #define NVT_RESET		0x1fb43e
 #define NVT_BOOT_READY		0x1fb50d
@@ -131,7 +130,6 @@ void nvt_thp_free_firmware(struct nvt_thp_firmware *image)
  * Vendor nvt_cmd_store(): host command register is at client_base + 0x50.
  * Write {cmd, val}, then poll until the first data byte reads 0.
  */
-#define NVT_HOST_CMD	0x130950
 
 static int nvt_host_cmd(struct regmap *map, u8 cmd, u8 val)
 {
@@ -171,6 +169,17 @@ static int nvt_host_cmd1(struct regmap *map, u8 cmd)
 			return 0;
 	}
 	return -ETIMEDOUT;
+}
+
+int nvt_thp_set_charger(struct regmap *map, bool online)
+{
+	return nvt_host_cmd1(map, online ? 0x53 : 0x51);
+}
+
+int nvt_thp_enter_sleep(struct regmap *map)
+{
+	/* Sleep-in stops the normal host command handshake. */
+	return regmap_write(map, NVT_HOST_CMD, 0x11);
 }
 
 /* Host command with two payload bytes (vendor sends 0x7b 04 01 at probe). */
@@ -356,16 +365,13 @@ static int nvt_thp_boot_firmware_flags(struct regmap *map,
 		}
 		if (i >= 100)
 			return -ETIMEDOUT;
-			/* Vendor post-boot commands (captured): 0x7b 00, 0x51, 0x53, then 0xbc. */
+		/* The caller sets the charger mode from the external supply state. */
 	{
 		struct device *dev = regmap_get_device(map);
 		int a = nvt_host_cmd(map, 0x7b, 0x00);
-		int b = nvt_host_cmd1(map, 0x51);
-		int c = nvt_host_cmd1(map, 0x53);
-		int d = nvt_host_cmd1(map, 0xbc);
+		int b = nvt_host_cmd1(map, 0xbc);
 
-		dev_dbg(dev, "touch post-boot 7b/51/53/bc: %d %d %d %d\n",
-			 a, b, c, d);
+		dev_dbg(dev, "touch post-boot 7b/bc: %d %d\n", a, b);
 	}
 	/* Vendor nvt_get_fw_info(). */
 		if (!regmap_bulk_read(map, NVT_FWINFO, fw, sizeof(fw)))
