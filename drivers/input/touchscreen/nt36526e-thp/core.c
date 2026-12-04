@@ -28,6 +28,7 @@
 #include <linux/unaligned.h>
 #include <linux/uaccess.h>
 #include "firmware.h"
+#include "report.h"
 
 #if IS_ENABLED(CONFIG_TOUCHSCREEN_NT36526E_THP_KUNIT_TEST)
 #include <kunit/test.h>
@@ -343,6 +344,24 @@ static void nvt_pen_battery_update(struct nvt_thp *nvt, u8 level)
  *   [77] pen battery.
  * Vendor buf[65] (our rep[64]) is the report checksum over buf[1..64].
  */
+static void nvt_release_pen(struct nvt_thp *nvt)
+{
+	struct input_dev *pen = nvt->pen_input;
+
+	if (!pen || !READ_ONCE(nvt->pen_down))
+		return;
+
+	WRITE_ONCE(nvt->pen_down, false);
+	input_report_key(pen, BTN_TOOL_PEN, 0);
+	input_report_key(pen, BTN_TOOL_RUBBER, 0);
+	input_report_key(pen, BTN_TOUCH, 0);
+	input_report_key(pen, BTN_STYLUS, 0);
+	input_report_key(pen, BTN_STYLUS2, 0);
+	input_report_abs(pen, ABS_PRESSURE, 0);
+	input_report_abs(pen, ABS_DISTANCE, 0);
+	input_sync(pen);
+}
+
 static void nvt_report_pen(struct nvt_thp *nvt, const u8 *rep)
 {
 	struct input_dev *pen = nvt->pen_input;
@@ -366,17 +385,7 @@ static void nvt_report_pen(struct nvt_thp *nvt, const u8 *rep)
 	}
 
 	if (type != 1 && type != 2) {
-		if (!READ_ONCE(nvt->pen_down))
-			return;
-		WRITE_ONCE(nvt->pen_down, false);
-		input_report_key(pen, BTN_TOOL_PEN, 0);
-		input_report_key(pen, BTN_TOOL_RUBBER, 0);
-		input_report_key(pen, BTN_TOUCH, 0);
-		input_report_key(pen, BTN_STYLUS, 0);
-		input_report_key(pen, BTN_STYLUS2, 0);
-		input_report_abs(pen, ABS_PRESSURE, 0);
-		input_report_abs(pen, ABS_DISTANCE, 0);
-		input_sync(pen);
+		nvt_release_pen(nvt);
 		return;
 	}
 
@@ -412,7 +421,7 @@ static void nvt_report_pen(struct nvt_thp *nvt, const u8 *rep)
 	input_report_abs(pen, ABS_PRESSURE, pressure);
 	input_report_abs(pen, ABS_TILT_X, tilt_x);
 	input_report_abs(pen, ABS_TILT_Y, tilt_y);
-	input_report_abs(pen, ABS_DISTANCE, distance ? 1 : 0);
+	input_report_abs(pen, ABS_DISTANCE, min_t(u16, distance, U8_MAX));
 	/* Vendor only (re)asserts the tool while the pen is in range. */
 	if (pressure || distance) {
 		input_report_key(pen, BTN_TOOL_PEN, type == 1);
@@ -424,17 +433,36 @@ static void nvt_report_pen(struct nvt_thp *nvt, const u8 *rep)
 	input_sync(pen);
 }
 
+static void nvt_release_inputs(struct nvt_thp *nvt)
+{
+	struct input_dev *input = nvt->input;
+
+	if (input && nvt->pressed) {
+		nvt->pressed = false;
+		if (mt) {
+			input_mt_drop_unused(input);
+			input_mt_sync_frame(input);
+		} else {
+			input_report_abs(input, ABS_PRESSURE, 0);
+			input_report_key(input, BTN_LEFT, 0);
+		}
+		input_report_key(input, BTN_TOUCH, 0);
+		input_sync(input);
+	}
+	nvt_release_pen(nvt);
+}
+
 static void nvt_report_touch(struct nvt_thp *nvt, const u8 *rep)
 {
 	struct input_dev *input = nvt->input;
-	bool was __attribute__((unused)) = nvt->pressed;
-	int i, slots = 0;
+	int i, contacts = 0;
 
-	for (i = 0; i < 10; i++) {
-		const u8 *s = rep + i * 6;
+	for (i = 0; i < NVT_TOUCH_SLOTS; i++) {
+		const u8 *s = rep + i * NVT_POINT_SIZE;
+		int slot = nvt_touch_slot(s[0]);
 		u16 x, y, sx, sy;
 
-		if (s[0] == 0xff)
+		if (slot < 0)
 			continue;
 		x = (s[1] << 8) | s[2];
 		y = (s[3] << 8) | s[4];
@@ -447,11 +475,12 @@ static void nvt_report_touch(struct nvt_thp *nvt, const u8 *rep)
 		default: sx = 35040 - y;     sy = x;             break;
 		}
 		if (mt) {
-			input_mt_slot(input, slots);
+			input_mt_slot(input, slot);
 			input_mt_report_slot_state(input, MT_TOOL_FINGER, true);
 			input_report_abs(input, ABS_MT_POSITION_X, sx);
 			input_report_abs(input, ABS_MT_POSITION_Y, sy);
-			input_report_abs(input, ABS_MT_PRESSURE, s[5]);
+			input_report_abs(input, ABS_MT_TOUCH_MAJOR, max_t(u8, 1, s[5]));
+			input_report_abs(input, ABS_MT_PRESSURE, 1);
 		} else {
 			input_report_abs(input, ABS_X, sx);
 			input_report_abs(input, ABS_Y, sy);
@@ -460,18 +489,17 @@ static void nvt_report_touch(struct nvt_thp *nvt, const u8 *rep)
 		nvt->last_x = sx;
 		nvt->last_y = sy;
 		nvt->last_pressure = s[5];
-		slots++;
+		contacts++;
 	}
 
-	/* The chip sends exactly one all-0xff report on release: react at once. */
-	nvt->pressed = slots > 0;
+	nvt->pressed = contacts > 0;
 	if (mt) {
 		input_mt_drop_unused(input);
 		input_mt_sync_frame(input);
 	}
-	input_report_key(input, BTN_TOUCH, slots > 0);
+	input_report_key(input, BTN_TOUCH, contacts > 0);
 	if (!mt)
-		input_report_key(input, BTN_LEFT, slots > 0);
+		input_report_key(input, BTN_LEFT, contacts > 0);
 	input_sync(input);
 }
 
@@ -483,7 +511,8 @@ static irqreturn_t nvt_irq(int irq, void *data)
 
 	/* The IRQ is enabled as soon as the firmware boots, but the input
 	 * device is registered later: never touch it before it exists. */
-	if (!READ_ONCE(nvt->running) || !READ_ONCE(nvt->input))
+	if (READ_ONCE(nvt->panel_off) || !READ_ONCE(nvt->running) ||
+	    !READ_ONCE(nvt->input))
 		return IRQ_HANDLED;
 	/* Standard Novatek report: 0x6d bytes at client_base, 6 bytes per slot. */
 	{
@@ -506,6 +535,9 @@ static irqreturn_t nvt_irq(int irq, void *data)
 			dev_dbg(&nvt->spi->dev, "frame %*ph\n", 80, rep);
 		}
 	}
+	if (READ_ONCE(nvt->panel_off) || !nvt_report_checksum_valid(rep))
+		return IRQ_HANDLED;
+
 	nvt_report_touch(nvt, rep);
 	nvt_report_pen(nvt, rep);
 	return IRQ_HANDLED;
@@ -595,8 +627,9 @@ static int nvt_panel_disabling(struct drm_panel_follower *follower)
 	 * commit would stall, which is visible as a display init hiccup.
 	 */
 	if (!READ_ONCE(nvt->panel_off)) {
-		nvt_stop_irq(nvt);
 		WRITE_ONCE(nvt->panel_off, true);
+		synchronize_irq(nvt->spi->irq);
+		nvt_release_inputs(nvt);
 	}
 	return 0;
 }
@@ -654,8 +687,9 @@ static int nvt_panel_unpreparing(struct drm_panel_follower *follower)
 
 	/* Commit thread context: atomics only, see nvt_panel_disabling(). */
 	if (!READ_ONCE(nvt->panel_off)) {
-		nvt_stop_irq(nvt);
 		WRITE_ONCE(nvt->panel_off, true);
+		synchronize_irq(nvt->spi->irq);
+		nvt_release_inputs(nvt);
 	}
 	if (reinit_on_wake)
 		WRITE_ONCE(nvt->running, false);
@@ -990,7 +1024,10 @@ static int nvt_probe(struct spi_device *spi)
 		input_set_abs_params(nvt->input, ABS_MT_POSITION_X, 0, 35040, 0, 0);
 		input_set_abs_params(nvt->input, ABS_MT_POSITION_Y, 0, 21900, 0, 0);
 		input_set_abs_params(nvt->input, ABS_MT_PRESSURE, 0, 255, 0, 0);
-		input_mt_init_slots(nvt->input, 10, INPUT_MT_DIRECT);
+		input_set_abs_params(nvt->input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
+		ret = input_mt_init_slots(nvt->input, NVT_TOUCH_SLOTS, INPUT_MT_DIRECT);
+		if (ret)
+			return ret;
 		input_set_capability(nvt->input, EV_KEY, BTN_TOUCH);
 	} else {
 		input_set_abs_params(nvt->input, ABS_X, 0, 35040, 0, 0);
@@ -1028,7 +1065,8 @@ static int nvt_probe(struct spi_device *spi)
 	input_abs_set_res(nvt->pen_input, ABS_X, 147);
 	input_abs_set_res(nvt->pen_input, ABS_Y, 147);
 	input_set_abs_params(nvt->pen_input, ABS_PRESSURE, 0, 4095, 0, 0);
-	input_set_abs_params(nvt->pen_input, ABS_DISTANCE, 0, 1, 0, 0);
+	/* The observed hover samples fit in 8 bits. */
+	input_set_abs_params(nvt->pen_input, ABS_DISTANCE, 0, U8_MAX, 0, 0);
 	input_set_abs_params(nvt->pen_input, ABS_TILT_X, -60, 60, 0, 0);
 	input_set_abs_params(nvt->pen_input, ABS_TILT_Y, -60, 60, 0, 0);
 	input_set_capability(nvt->pen_input, EV_KEY, BTN_TOOL_PEN);
