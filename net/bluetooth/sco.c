@@ -950,6 +950,8 @@ static void sco_conn_defer_accept(struct hci_conn *conn, u16 setting)
 		cp.role = 0x00; /* Ignored */
 
 		hci_send_cmd(hdev, HCI_OP_ACCEPT_CONN_REQ, sizeof(cp), &cp);
+	} else if (enhanced_accept_sync_conn_capable(hdev)) {
+		hci_enhanced_accept_sync_conn(conn, setting);
 	} else {
 		struct hci_cp_accept_sync_conn_req cp;
 
@@ -998,6 +1000,8 @@ static int sco_sock_recvmsg(struct socket *sock, struct msghdr *msg,
 
 	if (sk->sk_state == BT_CONNECT2 &&
 	    test_bit(BT_SK_DEFER_SETUP, &bt_sk(sk)->flags)) {
+		if (pi->codec.data_path)
+			pi->conn->hcon->codec = pi->codec;
 		sco_conn_defer_accept(pi->conn->hcon, pi->setting);
 		sk->sk_state = BT_CONFIG;
 
