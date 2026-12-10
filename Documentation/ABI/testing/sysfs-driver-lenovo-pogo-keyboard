@@ -1,0 +1,12 @@
+What:		/sys/bus/serial/devices/.../touchpad_autosleep
+Date:		December 2026
+Contact:	linux-input@vger.kernel.org
+Description:
+		Read or write the automatic sleep setting for the touchpad on
+		the Lenovo TB378FC pogo keyboard. 0 disables automatic sleep
+		while the display is on (default), and 1 enables it.
+
+		A write applies immediately when the keyboard is connected and
+		the display is on. The driver remembers the requested setting
+		across reconnects and reapplies it after firmware resets or when
+		the display turns on. Reads report the requested setting.
