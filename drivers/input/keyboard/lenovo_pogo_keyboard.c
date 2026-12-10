@@ -237,7 +237,9 @@ struct lenovo_pogo_kb {
 	spinlock_t cmd_lock;
 	struct completion cmd_done;
 	bool cmd_waiting;
-	u8 cmd_expected_hdr;
+	/* The sender owns this buffer while cmd_waiting is set. */
+	const u8 *cmd_request;
+	size_t cmd_echo_len;
 	u8 cmd_resp[LENOVO_KB_MAX_RAW_LEN];
 	size_t cmd_resp_len;
 };
@@ -361,7 +363,8 @@ static int lenovo_ppp_decode(const u8 *frame, size_t frame_len,
 }
 
 static int lenovo_kb_transfer(struct lenovo_pogo_kb *kb, const u8 *tx_data,
-			      size_t tx_len, u8 *rx_buf, size_t *rx_len)
+			      size_t tx_len, bool verify_echo,
+			      u8 *rx_buf, size_t *rx_len)
 {
 	u8 scram[LENOVO_KB_MAX_RAW_LEN];
 	u8 frame[LENOVO_KB_MAX_FRAME_LEN];
@@ -385,7 +388,8 @@ static int lenovo_kb_transfer(struct lenovo_pogo_kb *kb, const u8 *tx_data,
 
 		spin_lock_irqsave(&kb->cmd_lock, flags);
 		reinit_completion(&kb->cmd_done);
-		kb->cmd_expected_hdr = tx_data[0];
+		kb->cmd_request = tx_data;
+		kb->cmd_echo_len = verify_echo ? tx_len : 0;
 		kb->cmd_resp_len = 0;
 		kb->cmd_waiting = true;
 		spin_unlock_irqrestore(&kb->cmd_lock, flags);
@@ -434,7 +438,7 @@ static int lenovo_kb_set_software_power(struct lenovo_pogo_kb *kb, bool active)
 	int i, ret = -EIO;
 
 	for (i = 0; i < 3; i++) {
-		ret = lenovo_kb_transfer(kb, cmd, sizeof(cmd), resp, &rlen);
+		ret = lenovo_kb_transfer(kb, cmd, sizeof(cmd), false, resp, &rlen);
 		if (!ret && rlen >= 5 &&
 		    resp[0] == HOST_CMD_ACK_HEADER &&
 		    resp[1] == 0x03 &&
@@ -451,10 +455,33 @@ static int lenovo_kb_send_led_cmd(struct lenovo_pogo_kb *kb, u8 subcmd, bool on)
 {
 	u8 cmd[5] = { HOST_CMD_HEADER, 0x03, subcmd, 0x01, on ? 0x01 : 0x00 };
 
-	return lenovo_kb_transfer(kb, cmd, sizeof(cmd), NULL, NULL);
+	return lenovo_kb_transfer(kb, cmd, sizeof(cmd), false, NULL, NULL);
 }
 
-static int lenovo_kb_restore_leds(struct lenovo_pogo_kb *kb)
+static int lenovo_kb_set_tp_autosleep(struct lenovo_pogo_kb *kb, bool enable)
+{
+	u8 cmd[6] = {
+		HOST_CMD_HEADER, 0x04, SUBCMD_TP_AUTOSLEEP, 0x02,
+		enable ? 0x01 : 0x00,
+		enable ? 0x05 : 0x00,
+	};
+	int ret;
+
+	if (!test_bit(KB_BIT_CONNECTED, &kb->flags) ||
+	    !test_bit(KB_BIT_LCD_ON, &kb->flags) ||
+	    test_bit(KB_BIT_OTA_ACTIVE, &kb->flags))
+		return 0;
+
+	/* The stock driver requires the MCU to echo this command verbatim. */
+	ret = lenovo_kb_transfer(kb, cmd, sizeof(cmd), true, NULL, NULL);
+	if (ret)
+		dev_warn_ratelimited(kb->dev, "failed to configure touchpad autosleep: %d\n",
+				     ret);
+
+	return ret;
+}
+
+static void lenovo_kb_restore_settings(struct lenovo_pogo_kb *kb)
 {
 	u8 cmd[8] = {
 		HOST_CMD_HEADER, 0x06, SUBCMD_RESTORE_LEDS, 0x04,
@@ -465,22 +492,11 @@ static int lenovo_kb_restore_leds(struct lenovo_pogo_kb *kb)
 	};
 	int ret;
 
-	ret = lenovo_kb_transfer(kb, cmd, sizeof(cmd), NULL, NULL);
+	ret = lenovo_kb_transfer(kb, cmd, sizeof(cmd), false, NULL, NULL);
 	if (!ret && test_bit(KB_BIT_FNLOCK, &kb->flags))
 		lenovo_kb_send_led_cmd(kb, SUBCMD_FNLOCK, true);
 
-	return ret;
-}
-
-static int lenovo_kb_set_tp_autosleep(struct lenovo_pogo_kb *kb, bool enable)
-{
-	u8 cmd[6] = {
-		HOST_CMD_HEADER, 0x04, SUBCMD_TP_AUTOSLEEP, 0x02,
-		enable ? 0x01 : 0x00,
-		enable ? 0x05 : 0x00,
-	};
-
-	return lenovo_kb_transfer(kb, cmd, sizeof(cmd), NULL, NULL);
+	lenovo_kb_set_tp_autosleep(kb, test_bit(KB_BIT_TP_AUTOSLEEP, &kb->flags));
 }
 
 static void lenovo_kb_release_all_keys(struct lenovo_pogo_kb *kb)
@@ -779,8 +795,10 @@ static void lenovo_kb_handle_packet(struct lenovo_pogo_kb *kb, const u8 *pkt,
 	case 0x83:
 		spin_lock_irqsave(&kb->cmd_lock, flags);
 		if (kb->cmd_waiting &&
-		    (cmd == kb->cmd_expected_hdr ||
-		     cmd == (u8)(kb->cmd_expected_hdr + 1))) {
+		    (cmd == kb->cmd_request[0] ||
+		     cmd == (u8)(kb->cmd_request[0] + 1)) &&
+		    (!kb->cmd_echo_len ||
+		     (len == kb->cmd_echo_len && !memcmp(pkt, kb->cmd_request, len)))) {
 			size_t copy_len = min(len, sizeof(kb->cmd_resp));
 
 			memcpy(kb->cmd_resp, pkt, copy_len);
@@ -1024,7 +1042,7 @@ static void lenovo_kb_connect_work_fn(struct work_struct *work)
 	if (!ret) {
 		set_bit(KB_BIT_CONNECTED, &kb->flags);
 		if (test_bit(KB_BIT_LCD_ON, &kb->flags))
-			lenovo_kb_restore_leds(kb);
+			lenovo_kb_restore_settings(kb);
 	} else {
 		dev_err(kb->dev, "failed to register input devices: %d\n", ret);
 	}
@@ -1046,9 +1064,7 @@ static void lenovo_kb_lcd_work_fn(struct work_struct *work)
 	if (test_bit(KB_BIT_LCD_ON, &kb->flags)) {
 		if (lenovo_kb_set_software_power(kb, true))
 			dev_warn(kb->dev, "failed to wake keyboard MCU\n");
-		lenovo_kb_restore_leds(kb);
-		if (test_bit(KB_BIT_TP_AUTOSLEEP, &kb->flags))
-			lenovo_kb_set_tp_autosleep(kb, true);
+		lenovo_kb_restore_settings(kb);
 	} else {
 		lenovo_kb_release_all_keys(kb);
 		if (lenovo_kb_set_software_power(kb, false))
@@ -1075,9 +1091,7 @@ static void lenovo_kb_restore_work_fn(struct work_struct *work)
 	if (test_bit(KB_BIT_CONNECTED, &kb->flags) &&
 	    test_bit(KB_BIT_LCD_ON, &kb->flags)) {
 		lenovo_kb_release_all_keys(kb);
-		lenovo_kb_restore_leds(kb);
-		if (test_bit(KB_BIT_TP_AUTOSLEEP, &kb->flags))
-			lenovo_kb_set_tp_autosleep(kb, true);
+		lenovo_kb_restore_settings(kb);
 	}
 	mutex_unlock(&kb->state_lock);
 }
@@ -1202,11 +1216,42 @@ static ssize_t touchpad_enable_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(touchpad_enable);
 
+static ssize_t touchpad_autosleep_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct lenovo_pogo_kb *kb = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", test_bit(KB_BIT_TP_AUTOSLEEP, &kb->flags));
+}
+
+static ssize_t touchpad_autosleep_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct lenovo_pogo_kb *kb = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&kb->state_lock);
+	ret = lenovo_kb_set_tp_autosleep(kb, enable);
+	if (ret)
+		return ret;
+
+	assign_bit(KB_BIT_TP_AUTOSLEEP, &kb->flags, enable);
+	return count;
+}
+static DEVICE_ATTR_RW(touchpad_autosleep);
+
 static struct attribute *lenovo_kb_attrs[] = {
 	&dev_attr_connected.attr,
 	&dev_attr_plug_status.attr,
 	&dev_attr_fnlock.attr,
 	&dev_attr_touchpad_enable.attr,
+	&dev_attr_touchpad_autosleep.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(lenovo_kb);
