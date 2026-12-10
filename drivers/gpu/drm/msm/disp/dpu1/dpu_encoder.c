@@ -1819,7 +1819,6 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 	/* update pending counts and trigger kickoff ctl flush atomically */
 	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
 
-	/* don't perform flush/start operations for slave encoders */
 	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
 		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
 
@@ -1827,6 +1826,17 @@ static void _dpu_encoder_kickoff_phys(struct dpu_encoder_virt *dpu_enc)
 			continue;
 
 		ctl = phys->hw_ctl;
+
+		/*
+		 * Both halves of a split video interface can share one CTL.
+		 * Its mask already covers both interfaces. Only the master
+		 * handles vblank and retires the pending kickoff.
+		 */
+		if (phys->split_role == ENC_ROLE_SLAVE &&
+		    phys->intf_mode == INTF_MODE_VIDEO && dpu_enc->cur_master &&
+		    dpu_enc->cur_master->enable_state != DPU_ENC_DISABLED &&
+		    ctl == dpu_enc->cur_master->hw_ctl)
+			continue;
 
 		/*
 		 * This is cleared in frame_done worker, which isn't invoked
