@@ -220,10 +220,15 @@ static void pmic_glink_ucsi_connector_status(struct ucsi_connector *con)
 
 	orientation = gpiod_get_value(ucsi->port_orientation[con->num - 1]);
 	if (orientation >= 0) {
-		typec_set_orientation(con->port,
-				      orientation ?
-				      TYPEC_ORIENTATION_REVERSE :
-				      TYPEC_ORIENTATION_NORMAL);
+		enum typec_orientation direction = orientation ?
+			TYPEC_ORIENTATION_REVERSE : TYPEC_ORIENTATION_NORMAL;
+
+		/* A repeated CC reading must not undo the codec's ground swap. */
+		if (UCSI_CONSTAT(con, PARTNER_TYPE) == UCSI_CONSTAT_PARTNER_TYPE_AUDIO &&
+		    typec_get_orientation(con->port) == direction)
+			return;
+
+		typec_set_orientation(con->port, direction);
 	}
 }
 

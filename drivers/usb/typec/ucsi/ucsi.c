@@ -1205,6 +1205,8 @@ static int ucsi_check_connector_capability(struct ucsi_connector *con)
 
 static void ucsi_orientation(struct ucsi_connector *con)
 {
+	enum typec_orientation orientation;
+
 	if (con->ucsi->version < UCSI_VERSION_2_0)
 		return;
 
@@ -1215,14 +1217,20 @@ static void ucsi_orientation(struct ucsi_connector *con)
 
 	switch (UCSI_CONSTAT(con, ORIENTATION)) {
 	case UCSI_CONSTAT_ORIENTATION_NORMAL:
-		typec_set_orientation(con->port, TYPEC_ORIENTATION_NORMAL);
+		orientation = TYPEC_ORIENTATION_NORMAL;
 		break;
 	case UCSI_CONSTAT_ORIENTATION_REVERSE:
-		typec_set_orientation(con->port, TYPEC_ORIENTATION_REVERSE);
+		orientation = TYPEC_ORIENTATION_REVERSE;
 		break;
 	default:
-		break;
+		return;
 	}
+
+	if (UCSI_CONSTAT(con, PARTNER_TYPE) == UCSI_CONSTAT_PARTNER_TYPE_AUDIO &&
+	    typec_get_orientation(con->port) == orientation)
+		return;
+
+	typec_set_orientation(con->port, orientation);
 }
 
 static void ucsi_pwr_opmode_change(struct ucsi_connector *con)
@@ -1492,10 +1500,17 @@ static void ucsi_handle_connector_change(struct work_struct *work)
 	}
 
 	if (change & UCSI_CONSTAT_CONNECT_CHANGE) {
+		bool audio = UCSI_CONSTAT(con, CONNECTED) &&
+			     UCSI_CONSTAT(con, PARTNER_TYPE) == UCSI_CONSTAT_PARTNER_TYPE_AUDIO;
+
 		typec_set_pwr_role(con->port, role);
 		ucsi_port_psy_changed(con);
+		/* The analog mux starts jack detection when audio mode is set. */
+		if (audio)
+			ucsi_orientation(con);
 		ucsi_partner_change(con);
-		ucsi_orientation(con);
+		if (!audio)
+			ucsi_orientation(con);
 
 		if (UCSI_CONSTAT(con, CONNECTED)) {
 			ucsi_register_partner(con);
@@ -1956,6 +1971,8 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
 		ucsi_register_partner(con);
 		ucsi_pwr_opmode_change(con);
 		ucsi_orientation(con);
+		if (UCSI_CONSTAT(con, PARTNER_TYPE) == UCSI_CONSTAT_PARTNER_TYPE_AUDIO)
+			typec_set_mode(con->port, TYPEC_MODE_AUDIO);
 		ucsi_port_psy_changed(con);
 		if (con->ucsi->cap.features & UCSI_CAP_GET_PD_MESSAGE)
 			ucsi_get_partner_identity(con);
