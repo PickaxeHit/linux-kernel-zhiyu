@@ -853,6 +853,40 @@ int wcd_clsh_ctrl_set_state(struct wcd_clsh_ctrl *ctrl,
 		return -EINVAL;
 	}
 
+	if (ctrl->codec_version >= WCD937X) {
+		int old_state = ctrl->state;
+
+		switch (clsh_event) {
+		case WCD_CLSH_EVENT_PRE_DAC:
+			if (old_state & nstate)
+				return 0;
+			ctrl->state = old_state | nstate;
+			ctrl->mode = mode;
+			/*
+			 * Only bring up shared buck/flyback/IQ controls on the
+			 * first active output; re-running force_iq_ctl when a
+			 * second channel (e.g. HPHR after HPHL) enables would
+			 * clobber CLASSH_MODE_2/3 and FLYBACK_VNEGDAC_CTRL_2
+			 * while refcounted buck_ctrl/flyback_ctrl skip restore.
+			 */
+			if (old_state == WCD_CLSH_STATE_IDLE)
+				_wcd_clsh_ctrl_set_state(ctrl, nstate,
+							 CLSH_REQ_ENABLE, mode);
+			break;
+		case WCD_CLSH_EVENT_POST_PA:
+			if (!(old_state & nstate))
+				return 0;
+			ctrl->state = old_state & ~nstate;
+			if (ctrl->state == WCD_CLSH_STATE_IDLE) {
+				_wcd_clsh_ctrl_set_state(ctrl, nstate,
+							 CLSH_REQ_DISABLE, mode);
+				ctrl->mode = CLS_H_NORMAL;
+			}
+			break;
+		}
+		return 0;
+	}
+
 	switch (clsh_event) {
 	case WCD_CLSH_EVENT_PRE_DAC:
 		_wcd_clsh_ctrl_set_state(ctrl, nstate, CLSH_REQ_ENABLE, mode);
