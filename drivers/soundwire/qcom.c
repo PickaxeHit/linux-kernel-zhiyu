@@ -876,6 +876,26 @@ static bool swrm_wait_for_frame_gen_enabled(struct qcom_swrm_ctrl *ctrl)
 	return false;
 }
 
+static bool swrm_wait_for_link_disconnected(struct qcom_swrm_ctrl *ctrl)
+{
+	int retry = SWRM_LINK_STATUS_RETRY_CNT;
+	u32 comp_sts = 0;
+
+	do {
+		ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_FRAME_GEN_ENABLED],
+			       &comp_sts);
+		if (!(comp_sts & SWRM_FRM_GEN_ENABLED))
+			return true;
+
+		usleep_range(500, 510);
+	} while (retry--);
+
+	dev_err(ctrl->dev, "%s: link status not disconnected (0x%x)\n",
+		__func__, comp_sts);
+
+	return false;
+}
+
 static int qcom_swrm_init(struct qcom_swrm_ctrl *ctrl)
 {
 	u32 val;
@@ -1783,6 +1803,31 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 		ret = sdw_bus_exit_clk_stop(&ctrl->bus);
 		if (ret < 0)
 			dev_err(ctrl->dev, "bus failed to exit clock stop %d\n", ret);
+
+		{
+			u32 slave_status = 0;
+
+			ctrl->reg_read(ctrl, SWRM_MCP_SLV_STATUS, &slave_status);
+			if (ret < 0 || (slave_status & SWRM_MCP_SLV_STATUS_MASK)) {
+				dev_warn(ctrl->dev,
+					 "swrm resume recovery (ret=%d slv_status=0x%x), resetting bus\n",
+					 ret, slave_status);
+				reinit_completion(&ctrl->enumeration);
+				ctrl->reg_write(ctrl, SWRM_COMP_SW_RESET, 0x01);
+				usleep_range(100, 105);
+
+				qcom_swrm_init(ctrl);
+
+				usleep_range(100, 105);
+				if (!swrm_wait_for_frame_gen_enabled(ctrl))
+					dev_err(ctrl->dev, "link failed to connect\n");
+
+				wait_for_completion_timeout(&ctrl->enumeration,
+							    msecs_to_jiffies(TIMEOUT_MS));
+				qcom_swrm_get_device_status(ctrl);
+				sdw_handle_slave_status(&ctrl->bus, ctrl->status);
+			}
+		}
 	}
 
 	return 0;
@@ -1814,6 +1859,11 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 		if (ret < 0 && ret != -ENODATA) {
 			dev_err(dev, "bus clock stop failed %d", ret);
 			return ret;
+		}
+
+		if (ctrl->version >= SWRM_VERSION_2_0_0) {
+			usleep_range(100, 105);
+			swrm_wait_for_link_disconnected(ctrl);
 		}
 	}
 
