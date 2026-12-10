@@ -14,37 +14,59 @@
 #include <linux/gpio/consumer.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
+#include <linux/soc/qcom/wcd939x-usbss.h>
 
-#define WCD_USBSS_PMP_OUT1			0x2
+#define WCD_USBSS_PMP_EN			0x01
+#define WCD_USBSS_PMP_OUT1			0x02
+#define WCD_USBSS_PMP_OUT1_REV1_AUDIO_EN	BIT(6)
+#define WCD_USBSS_PMP_OUT1_PD_DIS		BIT(5)
+#define WCD_USBSS_PMP_CLK			0x04
+#define WCD_USBSS_OVP_STATUS			0x15
+#define WCD_USBSS_OVP_STATUS_SURGE_FAULT	BIT(1)
+#define WCD_USBSS_DP_EN				0x1e
+#define WCD_USBSS_DP_BIAS			0x1f
 
 #define WCD_USBSS_DP_DN_MISC1			0x20
 
 #define WCD_USBSS_DP_DN_MISC1_DP_PCOMP_2X_DYN_BST_ON_EN			BIT(3)
 #define WCD_USBSS_DP_DN_MISC1_DN_PCOMP_2X_DYN_BST_ON_EN			BIT(0)
 
+#define WCD_USBSS_DN_EN				0x21
+#define WCD_USBSS_DN_BIAS			0x22
 #define WCD_USBSS_MG1_EN			0x24
 
+#define WCD_USBSS_MG1_EN_OVP_EN						GENMASK(3, 2)
 #define WCD_USBSS_MG1_EN_CT_SNS_EN					BIT(1)
 
 #define WCD_USBSS_MG1_BIAS			0x25
 
 #define WCD_USBSS_MG1_BIAS_PCOMP_DYN_BST_EN				BIT(3)
+#define WCD_USBSS_MG1_BIAS_PD_EN					BIT(0)
 
 #define WCD_USBSS_MG1_MISC			0x27
 
 #define WCD_USBSS_MG1_MISC_PCOMP_2X_DYN_BST_ON_EN			BIT(5)
+#define WCD_USBSS_MG1_MISC_PCOMP_DYN_BST_CTL				BIT(2)
 
 #define WCD_USBSS_MG2_EN			0x28
 
+#define WCD_USBSS_MG2_EN_OVP_EN						GENMASK(3, 2)
 #define WCD_USBSS_MG2_EN_CT_SNS_EN					BIT(1)
 
 #define WCD_USBSS_MG2_BIAS			0x29
 
 #define WCD_USBSS_MG2_BIAS_PCOMP_DYN_BST_EN				BIT(3)
+#define WCD_USBSS_MG2_BIAS_PD_EN					BIT(0)
 
-#define WCD_USBSS_MG2_MISC			0x30
+#define WCD_USBSS_MG2_MISC			0x2b
 
 #define WCD_USBSS_MG2_MISC_PCOMP_2X_DYN_BST_ON_EN			BIT(5)
+#define WCD_USBSS_MG2_MISC_PCOMP_DYN_BST_CTL				BIT(2)
+
+#define WCD_USBSS_OVP_CTL			0x2c
+#define WCD_USBSS_CP_CTL			0x3d
+#define WCD_USBSS_LDO_CTL			0x43
+#define WCD_USBSS_OVP_TRIM			0x63
 
 #define WCD_USBSS_DISP_AUXP_THRESH		0x80
 
@@ -53,6 +75,9 @@
 #define WCD_USBSS_DISP_AUXP_CTL			0x81
 
 #define WCD_USBSS_DISP_AUXP_CTL_LK_CANCEL_TRK_COEFF			GENMASK(2, 0)
+
+#define WCD_USBSS_DISP_AUXM_THRESH		0x82
+#define WCD_USBSS_DISP_AUXM_THRESH_DISP_AUXM_OVPON_CM			GENMASK(7, 5)
 
 #define WCD_USBSS_CPLDO_CTL2			0xa1
 
@@ -112,12 +137,18 @@
 #define WCD_USBSS_USB_SS_CNTL_RCO_EN					BIT(3)
 #define WCD_USBSS_USB_SS_CNTL_USB_SS_MODE				GENMASK(2, 0)
 
+#define WCD_USBSS_USB_SS_CNTL_USB_SS_MODE_AATC_ULP	1
 #define WCD_USBSS_USB_SS_CNTL_USB_SS_MODE_AATC		2
+#define WCD_USBSS_USB_SS_CNTL_USB_SS_MODE_AATC_ACTIVE	4
 #define WCD_USBSS_USB_SS_CNTL_USB_SS_MODE_USB		5
 
 #define WCD_USBSS_AUDIO_FSM_START		0x433
 
 #define WCD_USBSS_AUDIO_FSM_START_AUDIO_FSM_AUDIO_TRIG			BIT(0)
+
+#define WCD_USBSS_CHIP_REV			0x439
+#define WCD_USBSS_LIN_SW_TAP_R0_LSB		0x469
+#define WCD_USBSS_LIN_SW_TAP_R1_LSB		0x46b
 
 #define WCD_USBSS_RATIO_SPKR_REXT_L_LSB		0x461
 #define WCD_USBSS_RATIO_SPKR_REXT_L_MSB		0x462
@@ -197,7 +228,13 @@ struct wcd939x_usbss {
 	enum typec_orientation orientation;
 	unsigned long mode;
 	unsigned int svid;
+	unsigned int chip_rev;
+	bool audio_active;
+	bool pa_active;
 };
+
+static DEFINE_MUTEX(wcd939x_usbss_global_lock);
+static struct wcd939x_usbss *wcd939x_usbss_inst;
 
 static const struct regmap_range_cfg wcd939x_usbss_ranges[] = {
 	{
@@ -237,6 +274,260 @@ static const struct {
 	{ WCD_USBSS_RATIO_SPKR_REXT_R_MSB, GENMASK(6, 0), 0x04 },
 };
 
+static int wcd939x_usbss_pd_pu_enable(struct wcd939x_usbss *usbss)
+{
+	int ret;
+
+	ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_PMP_OUT1,
+				WCD_USBSS_PMP_OUT1_PD_DIS);
+	if (ret)
+		return ret;
+	ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_OVP_CTL, BIT(5));
+	if (ret)
+		return ret;
+	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_DP_BIAS, BIT(0));
+	if (ret)
+		return ret;
+	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_DN_BIAS, BIT(0));
+	if (ret)
+		return ret;
+	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_MG1_BIAS,
+			      WCD_USBSS_MG1_BIAS_PD_EN);
+	if (ret)
+		return ret;
+	return regmap_set_bits(usbss->regmap, WCD_USBSS_MG2_BIAS,
+			       WCD_USBSS_MG2_BIAS_PD_EN);
+}
+
+static int wcd939x_usbss_init_hw(struct wcd939x_usbss *usbss)
+{
+	unsigned int rev = 0;
+	int ret;
+
+	/* Disable standby */
+	ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
+				WCD_USBSS_USB_SS_CNTL_STANDBY_STATE);
+	if (ret)
+		return ret;
+
+	/* Program OVP thresholds and bias defaults matching vendor init */
+	ret = regmap_update_bits(usbss->regmap, WCD_USBSS_OVP_TRIM, 0x77, 0x77);
+	if (ret)
+		return ret;
+
+	/* Raise DP/DN OVP threshold to 6 (applied after WCD939X reset on stock) */
+	ret = regmap_update_bits(usbss->regmap, WCD_USBSS_DP_EN, GENMASK(3, 1),
+				 6 << 1);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(usbss->regmap, WCD_USBSS_DN_EN, GENMASK(3, 1),
+				 6 << 1);
+	if (ret)
+		return ret;
+	ret = regmap_write(usbss->regmap, WCD_USBSS_OVP_TRIM, 0x7f);
+	if (ret)
+		return ret;
+
+	ret = regmap_update_bits(usbss->regmap, WCD_USBSS_DISP_AUXP_CTL,
+				 WCD_USBSS_DISP_AUXP_CTL_LK_CANCEL_TRK_COEFF,
+				 FIELD_PREP(WCD_USBSS_DISP_AUXP_CTL_LK_CANCEL_TRK_COEFF, 1));
+	if (ret)
+		return ret;
+	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_DISP_AUXP_THRESH,
+			      WCD_USBSS_DISP_AUXP_THRESH_DISP_AUXP_OVPON_CM);
+	if (ret)
+		return ret;
+	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_DISP_AUXM_THRESH,
+			      WCD_USBSS_DISP_AUXM_THRESH_DISP_AUXM_OVPON_CM);
+	if (ret)
+		return ret;
+
+	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_MG1_EN,
+			      WCD_USBSS_MG1_EN_OVP_EN);
+	if (ret)
+		return ret;
+	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_MG2_EN,
+			      WCD_USBSS_MG2_EN_OVP_EN);
+	if (ret)
+		return ret;
+
+	ret = regmap_read(usbss->regmap, WCD_USBSS_CHIP_REV, &rev);
+	if (ret)
+		return ret;
+	usbss->chip_rev = rev;
+	if (usbss->chip_rev == 1) {
+		ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_MG1_EN,
+					WCD_USBSS_MG1_EN_CT_SNS_EN);
+		if (ret)
+			return ret;
+		ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_MG2_EN,
+					WCD_USBSS_MG2_EN_CT_SNS_EN);
+		if (ret)
+			return ret;
+	}
+
+	ret = regmap_write(usbss->regmap, WCD_USBSS_LDO_CTL, 0x00);
+	if (ret)
+		return ret;
+	ret = regmap_write(usbss->regmap, WCD_USBSS_LIN_SW_TAP_R0_LSB, 0x00);
+	if (ret)
+		return ret;
+	ret = regmap_write(usbss->regmap, WCD_USBSS_LIN_SW_TAP_R1_LSB, 0x00);
+	if (ret)
+		return ret;
+
+	/* Set manual mode and linearizer RDAC cal code select */
+	ret = regmap_write(usbss->regmap, WCD_USBSS_FUNCTION_ENABLE, 0x05);
+	if (ret)
+		return ret;
+
+	/* Enable dynamic boosting for DP and DN */
+	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_DP_DN_MISC1,
+			      WCD_USBSS_DP_DN_MISC1_DP_PCOMP_2X_DYN_BST_ON_EN |
+			      WCD_USBSS_DP_DN_MISC1_DN_PCOMP_2X_DYN_BST_ON_EN);
+	if (ret)
+		return ret;
+
+	/* Enable dynamic boosting for MG1 OVP */
+	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_MG1_MISC,
+			      WCD_USBSS_MG1_MISC_PCOMP_2X_DYN_BST_ON_EN |
+			      WCD_USBSS_MG1_MISC_PCOMP_DYN_BST_CTL);
+	if (ret)
+		return ret;
+
+	/* Enable dynamic boosting for MG2 OVP */
+	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_MG2_MISC,
+			      WCD_USBSS_MG2_MISC_PCOMP_2X_DYN_BST_ON_EN |
+			      WCD_USBSS_MG2_MISC_PCOMP_DYN_BST_CTL);
+	if (ret)
+		return ret;
+
+	ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_EQUALIZER1,
+				WCD_USBSS_EQUALIZER1_EQ_EN);
+	if (ret)
+		return ret;
+
+	/* Write 0xFF to WCD_USBSS_CPLDO_CTL2 */
+	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_CPLDO_CTL2, 0xff);
+	if (ret)
+		return ret;
+
+	/* Set RCO_EN: WCD_USBSS_USB_SS_CNTL Bit<3> --> 0x0 --> 0x1 */
+	ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
+				WCD_USBSS_USB_SS_CNTL_RCO_EN);
+	if (ret)
+		return ret;
+
+	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
+			      WCD_USBSS_USB_SS_CNTL_RCO_EN);
+	if (ret)
+		return ret;
+
+	/* Disable all switches but enable the mux */
+	return regmap_write(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+			    WCD_USBSS_SWITCH_SETTINGS_ENABLE_DEVICE_ENABLE);
+}
+
+static int wcd939x_usbss_check_recover(struct wcd939x_usbss *usbss)
+{
+	unsigned int cpldo = 0, r015 = 0;
+	bool surge_stuck = false;
+	int i, ret;
+
+	ret = regmap_read(usbss->regmap, WCD_USBSS_CPLDO_CTL2, &cpldo);
+	if (ret)
+		return ret;
+
+	if (cpldo == 0xff) {
+		/*
+		 * OVP_STATUS bit 1 can toggle transiently during normal switch
+		 * and charge-pump activity; match vendor wcd_usbss_is_in_reset_state
+		 * by requiring 10 consecutive reads before declaring a surge fault.
+		 */
+		surge_stuck = true;
+		for (i = 0; i < 10; i++) {
+			ret = regmap_read(usbss->regmap, WCD_USBSS_OVP_STATUS, &r015);
+			if (ret)
+				return ret;
+			if (!(r015 & WCD_USBSS_OVP_STATUS_SURGE_FAULT)) {
+				surge_stuck = false;
+				break;
+			}
+		}
+		if (!surge_stuck)
+			return 0;
+	}
+
+	dev_warn_ratelimited(&usbss->client->dev,
+			     "USBSS fault/reset (r015=0x%02x cpldo=0x%02x), recovering\n",
+			     r015, cpldo);
+	usbss->audio_active = false;
+	usbss->pa_active = false;
+	return wcd939x_usbss_init_hw(usbss);
+}
+
+static int wcd939x_usbss_swap_sbu_inplace(struct wcd939x_usbss *usbss,
+					  bool reverse)
+{
+	int ret;
+
+	/*
+	 * Swap GND/MIC/SENSE in place without tearing down DN/DP audio lines
+	 * or toggling STANDBY, matching vendor case 4 / case 7 behavior.
+	 */
+	ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+				WCD_USBSS_SWITCH_SETTINGS_ENABLE_SENSE_SWITCHES |
+				WCD_USBSS_SWITCH_SETTINGS_ENABLE_MIC_SWITCHES |
+				WCD_USBSS_SWITCH_SETTINGS_ENABLE_AGND_SWITCHES);
+	if (ret)
+		return ret;
+
+	if (reverse) {
+		ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_MG1_BIAS,
+					WCD_USBSS_MG1_BIAS_PCOMP_DYN_BST_EN);
+		if (ret)
+			return ret;
+		ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_MG2_BIAS,
+					WCD_USBSS_MG2_BIAS_PCOMP_DYN_BST_EN);
+		if (ret)
+			return ret;
+		ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_SWITCH_SELECT1,
+					WCD_USBSS_SWITCH_SELECT1_AGND_SWITCHES);
+		if (ret)
+			return ret;
+		ret = regmap_update_bits(usbss->regmap, WCD_USBSS_SWITCH_SELECT0,
+					 WCD_USBSS_SWITCH_SELECT0_SENSE_SWITCHES |
+					 WCD_USBSS_SWITCH_SELECT0_MIC_SWITCHES,
+					 WCD_USBSS_SWITCH_SELECT0_MIC_SWITCHES);
+		if (ret)
+			return ret;
+	} else {
+		ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_MG2_BIAS,
+					WCD_USBSS_MG2_BIAS_PCOMP_DYN_BST_EN);
+		if (ret)
+			return ret;
+		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_MG1_BIAS,
+				      WCD_USBSS_MG1_BIAS_PCOMP_DYN_BST_EN);
+		if (ret)
+			return ret;
+		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SELECT1,
+				      WCD_USBSS_SWITCH_SELECT1_AGND_SWITCHES);
+		if (ret)
+			return ret;
+		ret = regmap_update_bits(usbss->regmap, WCD_USBSS_SWITCH_SELECT0,
+					 WCD_USBSS_SWITCH_SELECT0_SENSE_SWITCHES |
+					 WCD_USBSS_SWITCH_SELECT0_MIC_SWITCHES,
+					 WCD_USBSS_SWITCH_SELECT0_SENSE_SWITCHES);
+		if (ret)
+			return ret;
+	}
+
+	return regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+			       WCD_USBSS_SWITCH_SETTINGS_ENABLE_SENSE_SWITCHES |
+			       WCD_USBSS_SWITCH_SETTINGS_ENABLE_MIC_SWITCHES |
+			       WCD_USBSS_SWITCH_SETTINGS_ENABLE_AGND_SWITCHES);
+}
+
 static int wcd939x_usbss_set(struct wcd939x_usbss *usbss)
 {
 	bool reverse = (usbss->orientation == TYPEC_ORIENTATION_REVERSE);
@@ -273,6 +564,185 @@ static int wcd939x_usbss_set(struct wcd939x_usbss *usbss)
 	} else {
 		return -EOPNOTSUPP;
 	}
+
+	ret = wcd939x_usbss_check_recover(usbss);
+	if (ret)
+		return ret;
+
+	/* Already in AATC mode: perform in-place GND/MIC orientation swap */
+	if (enable_audio && usbss->audio_active)
+		return wcd939x_usbss_swap_sbu_inplace(usbss, reverse);
+
+	/* Enable pull-up/pull-down bias and ensure device is out of standby */
+	ret = wcd939x_usbss_pd_pu_enable(usbss);
+	if (ret)
+		return ret;
+
+	/* Setup Audio Accessory mux/switch */
+	if (enable_audio) {
+		int i;
+
+		/*
+		 * AATC switch configuration:
+		 * "Normal":
+		 * - R: DNR
+		 * - L: DNL
+		 * - Sense: GSBU2
+		 * - Mic: MG1
+		 * - AGND: MG2
+		 * "Swapped":
+		 * - R: DNR
+		 * - L: DNL
+		 * - Sense: GSBU1
+		 * - Mic: MG2
+		 * - AGND: MG1
+		 * Swapped information is given by the codec MBHC logic
+		 */
+
+		/* Enter AATC ULP/idle mode with vendor charge-pump/LDO setup */
+		ret = regmap_update_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
+					 WCD_USBSS_USB_SS_CNTL_USB_SS_MODE,
+					 FIELD_PREP(WCD_USBSS_USB_SS_CNTL_USB_SS_MODE,
+						    WCD_USBSS_USB_SS_CNTL_USB_SS_MODE_AATC_ULP));
+		if (ret)
+			return ret;
+
+		ret = regmap_write(usbss->regmap, WCD_USBSS_PMP_EN, 0x0f);
+		if (ret)
+			return ret;
+		ret = regmap_write(usbss->regmap, WCD_USBSS_LDO_CTL, 0x9e);
+		if (ret)
+			return ret;
+		ret = regmap_write(usbss->regmap, WCD_USBSS_CP_CTL, 0x02);
+		if (ret)
+			return ret;
+		if (usbss->chip_rev == 1) {
+			ret = regmap_set_bits(usbss->regmap, WCD_USBSS_PMP_OUT1,
+					      WCD_USBSS_PMP_OUT1_REV1_AUDIO_EN);
+			if (ret)
+				return ret;
+		}
+
+		/* Disable all switches and trigger FSM */
+		ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+					WCD_USBSS_SWITCH_SETTINGS_ENABLE_DP_AUXP_TO_MGX_SWITCHES |
+					WCD_USBSS_SWITCH_SETTINGS_ENABLE_DP_AUXM_TO_MGX_SWITCHES |
+					WCD_USBSS_SWITCH_SETTINGS_ENABLE_DPR_SWITCHES |
+					WCD_USBSS_SWITCH_SETTINGS_ENABLE_DNL_SWITCHES |
+					WCD_USBSS_SWITCH_SETTINGS_ENABLE_SENSE_SWITCHES |
+					WCD_USBSS_SWITCH_SETTINGS_ENABLE_MIC_SWITCHES |
+					WCD_USBSS_SWITCH_SETTINGS_ENABLE_AGND_SWITCHES);
+		if (ret)
+			return ret;
+
+		ret = regmap_write_bits(usbss->regmap, WCD_USBSS_AUDIO_FSM_START,
+					WCD_USBSS_AUDIO_FSM_START_AUDIO_FSM_AUDIO_TRIG,
+					WCD_USBSS_AUDIO_FSM_START_AUDIO_FSM_AUDIO_TRIG);
+		if (ret)
+			return ret;
+
+		/* Enable OVP dynamic boost on both MG lines before disabling AGND side */
+		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_MG1_BIAS,
+				      WCD_USBSS_MG1_BIAS_PCOMP_DYN_BST_EN);
+		if (ret)
+			return ret;
+		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_MG2_BIAS,
+				      WCD_USBSS_MG2_BIAS_PCOMP_DYN_BST_EN);
+		if (ret)
+			return ret;
+
+		/* Select L/R and initial normal SBU/MIC polarity (matches vendor case 3) */
+		ret = regmap_update_bits(usbss->regmap, WCD_USBSS_SWITCH_SELECT0,
+					 WCD_USBSS_SWITCH_SELECT0_DNL_SWITCHES |
+					 WCD_USBSS_SWITCH_SELECT0_DPR_SWITCHES |
+					 WCD_USBSS_SWITCH_SELECT0_SENSE_SWITCHES |
+					 WCD_USBSS_SWITCH_SELECT0_MIC_SWITCHES,
+					 WCD_USBSS_SWITCH_SELECT0_SENSE_SWITCHES);
+		if (ret)
+			return ret;
+
+		ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_MG2_BIAS,
+					WCD_USBSS_MG2_BIAS_PCOMP_DYN_BST_EN);
+		if (ret)
+			return ret;
+
+		/* Enable SENSE, MIC switches */
+		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_SENSE_SWITCHES |
+				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_MIC_SWITCHES);
+		if (ret)
+			return ret;
+
+		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SELECT1,
+				      WCD_USBSS_SWITCH_SELECT1_AGND_SWITCHES);
+		if (ret)
+			return ret;
+
+		/* Enable AGND switches */
+		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_AGND_SWITCHES);
+		if (ret)
+			return ret;
+
+		/* Enable DPR, DNL switches */
+		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_DNL_SWITCHES |
+				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_DPR_SWITCHES);
+		if (ret)
+			return ret;
+
+		/* Setup FSM delays */
+		ret = regmap_write(usbss->regmap, WCD_USBSS_DELAY_L_SW, 0x02);
+		if (ret)
+			return ret;
+
+		ret = regmap_write(usbss->regmap, WCD_USBSS_DELAY_R_SW, 0x02);
+		if (ret)
+			return ret;
+
+		ret = regmap_write(usbss->regmap, WCD_USBSS_DELAY_MIC_SW, 0x01);
+		if (ret)
+			return ret;
+
+		/* Start FSM, force write */
+		ret = regmap_write_bits(usbss->regmap, WCD_USBSS_AUDIO_FSM_START,
+					WCD_USBSS_AUDIO_FSM_START_AUDIO_FSM_AUDIO_TRIG,
+					WCD_USBSS_AUDIO_FSM_START_AUDIO_FSM_AUDIO_TRIG);
+		if (ret)
+			return ret;
+
+		/* Default Linearizer coefficients */
+		for (i = 0; i < ARRAY_SIZE(wcd939x_usbss_coeff_init); ++i)
+			regmap_update_bits(usbss->regmap,
+					   wcd939x_usbss_coeff_init[i].offset,
+					   wcd939x_usbss_coeff_init[i].mask,
+					   wcd939x_usbss_coeff_init[i].value);
+
+		/* Pulse RCO_EN after AATC setup and wait 10ms to settle */
+		ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
+					WCD_USBSS_USB_SS_CNTL_RCO_EN);
+		if (ret)
+			return ret;
+		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
+				      WCD_USBSS_USB_SS_CNTL_RCO_EN);
+		if (ret)
+			return ret;
+		usleep_range(10000, 10100);
+
+		if (reverse) {
+			ret = wcd939x_usbss_swap_sbu_inplace(usbss, true);
+			if (ret)
+				return ret;
+		}
+
+		usbss->audio_active = true;
+		usbss->pa_active = false;
+		return 0;
+	}
+
+	/* Exiting audio or configuring USB/DP: restore audio defaults first */
+	usbss->audio_active = false;
+	usbss->pa_active = false;
 
 	/* Disable all switches */
 	ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
@@ -324,139 +794,32 @@ static int wcd939x_usbss_set(struct wcd939x_usbss *usbss)
 	ret = regmap_write_bits(usbss->regmap, WCD_USBSS_AUDIO_FSM_START,
 				WCD_USBSS_AUDIO_FSM_START_AUDIO_FSM_AUDIO_TRIG,
 				WCD_USBSS_AUDIO_FSM_START_AUDIO_FSM_AUDIO_TRIG);
+	if (ret)
+		return ret;
 
 	/* 35us to allow the SBU switch to turn off */
 	usleep_range(35, 1000);
-
-	/* Setup Audio Accessory mux/switch */
-	if (enable_audio) {
-		int i;
-
-		/*
-		 * AATC switch configuration:
-		 * "Normal":
-		 * - R: DNR
-		 * - L: DNL
-		 * - Sense: GSBU2
-		 * - Mic: MG1
-		 * - AGND: MG2
-		 * "Swapped":
-		 * - R: DNR
-		 * - L: DNL
-		 * - Sense: GSBU1
-		 * - Mic: MG2
-		 * - AGND: MG1
-		 * Swapped information is given by the codec MBHC logic
-		 */
-
-		/* Set AATC mode */
-		ret = regmap_update_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
-					 WCD_USBSS_USB_SS_CNTL_USB_SS_MODE,
-					 FIELD_PREP(WCD_USBSS_USB_SS_CNTL_USB_SS_MODE,
-						    WCD_USBSS_USB_SS_CNTL_USB_SS_MODE_AATC));
-		if (ret)
-			return ret;
-
-		/* Select L for DNL_SWITCHES and R for DPR_SWITCHES */
-		ret = regmap_update_bits(usbss->regmap, WCD_USBSS_SWITCH_SELECT0,
-				WCD_USBSS_SWITCH_SELECT0_DPR_SWITCHES |
-				WCD_USBSS_SWITCH_SELECT0_DNL_SWITCHES,
-				FIELD_PREP(WCD_USBSS_SWITCH_SELECT0_DNL_SWITCHES,
-					WCD_USBSS_SWITCH_SELECT0_DNL_SWITCH_L) |
-				FIELD_PREP(WCD_USBSS_SWITCH_SELECT0_DPR_SWITCHES,
-					WCD_USBSS_SWITCH_SELECT0_DPR_SWITCH_R));
-		if (ret)
-			return ret;
-
-		if (reverse)
-			/* Select MG2 for MIC, SBU1 for Sense */
-			ret = regmap_update_bits(usbss->regmap, WCD_USBSS_SWITCH_SELECT0,
-						 WCD_USBSS_SWITCH_SELECT0_MIC_SWITCHES,
-						 WCD_USBSS_SWITCH_SELECT0_MIC_SWITCHES);
-		else
-			/* Select MG1 for MIC, SBU2 for Sense */
-			ret = regmap_update_bits(usbss->regmap, WCD_USBSS_SWITCH_SELECT0,
-						 WCD_USBSS_SWITCH_SELECT0_SENSE_SWITCHES,
-						 WCD_USBSS_SWITCH_SELECT0_SENSE_SWITCHES);
-		if (ret)
-			return ret;
-
-		if (reverse)
-			/* Disable OVP_MG1_BIAS PCOMP_DYN_BST_EN */
-			ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_MG1_BIAS,
-						WCD_USBSS_MG1_BIAS_PCOMP_DYN_BST_EN);
-		else
-			/* Disable OVP_MG2_BIAS PCOMP_DYN_BST_EN */
-			ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_MG2_BIAS,
-						WCD_USBSS_MG2_BIAS_PCOMP_DYN_BST_EN);
-		if (ret)
-			return ret;
-
-		/*  Enable SENSE, MIC switches */
-		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
-				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_SENSE_SWITCHES |
-				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_MIC_SWITCHES);
-		if (ret)
-			return ret;
-
-		if (reverse)
-			/* Select MG1 for AGND_SWITCHES */
-			ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_SWITCH_SELECT1,
-						WCD_USBSS_SWITCH_SELECT1_AGND_SWITCHES);
-		else
-			/* Select MG2 for AGND_SWITCHES */
-			ret = regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SELECT1,
-					      WCD_USBSS_SWITCH_SELECT1_AGND_SWITCHES);
-		if (ret)
-			return ret;
-
-		/* Enable AGND switches */
-		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
-				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_AGND_SWITCHES);
-		if (ret)
-			return ret;
-
-		/* Enable DPR, DNL switches */
-		ret = regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
-				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_DNL_SWITCHES |
-				      WCD_USBSS_SWITCH_SETTINGS_ENABLE_DPR_SWITCHES);
-		if (ret)
-			return ret;
-
-		/* Setup FSM delays */
-		ret = regmap_write(usbss->regmap, WCD_USBSS_DELAY_L_SW, 0x02);
-		if (ret)
-			return ret;
-
-		ret = regmap_write(usbss->regmap, WCD_USBSS_DELAY_R_SW, 0x02);
-		if (ret)
-			return ret;
-
-		ret = regmap_write(usbss->regmap, WCD_USBSS_DELAY_MIC_SW, 0x01);
-		if (ret)
-			return ret;
-
-		/* Start FSM, force write */
-		ret = regmap_write_bits(usbss->regmap, WCD_USBSS_AUDIO_FSM_START,
-					WCD_USBSS_AUDIO_FSM_START_AUDIO_FSM_AUDIO_TRIG,
-					WCD_USBSS_AUDIO_FSM_START_AUDIO_FSM_AUDIO_TRIG);
-		if (ret)
-			return ret;
-
-		/* Default Linearlizer coefficients */
-		for (i = 0; i < ARRAY_SIZE(wcd939x_usbss_coeff_init); ++i)
-			regmap_update_bits(usbss->regmap,
-					   wcd939x_usbss_coeff_init[i].offset,
-					   wcd939x_usbss_coeff_init[i].mask,
-					   wcd939x_usbss_coeff_init[i].value);
-
-		return 0;
-	}
 
 	ret = regmap_update_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
 				 WCD_USBSS_USB_SS_CNTL_USB_SS_MODE,
 				 FIELD_PREP(WCD_USBSS_USB_SS_CNTL_USB_SS_MODE,
 					    WCD_USBSS_USB_SS_CNTL_USB_SS_MODE_USB));
+	if (ret)
+		return ret;
+
+	ret = regmap_write(usbss->regmap, WCD_USBSS_PMP_EN, 0x00);
+	if (ret)
+		return ret;
+	if (usbss->chip_rev == 1) {
+		ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_PMP_OUT1,
+					WCD_USBSS_PMP_OUT1_REV1_AUDIO_EN);
+		if (ret)
+			return ret;
+	}
+	ret = regmap_write(usbss->regmap, WCD_USBSS_LDO_CTL, 0x00);
+	if (ret)
+		return ret;
+	ret = regmap_write(usbss->regmap, WCD_USBSS_CP_CTL, 0x00);
 	if (ret)
 		return ret;
 
@@ -542,7 +905,13 @@ static int wcd939x_usbss_switch_set(struct typec_switch_dev *sw,
 	if (usbss->orientation != orientation) {
 		usbss->orientation = orientation;
 
-		ret = wcd939x_usbss_set(usbss);
+		/*
+		 * On unplug, orientation resets to NONE before mode leaves AUDIO.
+		 * Avoid reprogramming AATC into NORMAL right before exiting AUDIO.
+		 */
+		if (!(orientation == TYPEC_ORIENTATION_NONE &&
+		      usbss->mode == TYPEC_MODE_AUDIO))
+			ret = wcd939x_usbss_set(usbss);
 	}
 
 	mutex_unlock(&usbss->lock);
@@ -558,7 +927,22 @@ static int wcd939x_usbss_mux_set(struct typec_mux_dev *mux,
 				 struct typec_mux_state *state)
 {
 	struct wcd939x_usbss *usbss = typec_mux_get_drvdata(mux);
+	unsigned long prev_mode;
+	bool leaving_audio;
 	int ret = 0;
+
+	mutex_lock(&usbss->lock);
+	prev_mode = usbss->mode;
+	leaving_audio = (prev_mode == TYPEC_MODE_AUDIO &&
+			 state->mode != TYPEC_MODE_AUDIO);
+	mutex_unlock(&usbss->lock);
+
+	/*
+	 * On audio unplug, notify the codec MBHC first (matching vendor order)
+	 * so MBHC stops and clears state before USBSS disconnects analog lines.
+	 */
+	if (leaving_audio)
+		typec_mux_set(usbss->codec, state);
 
 	mutex_lock(&usbss->lock);
 
@@ -575,12 +959,129 @@ static int wcd939x_usbss_mux_set(struct typec_mux_dev *mux,
 
 	mutex_unlock(&usbss->lock);
 
-	if (ret)
+	if (ret || leaving_audio)
 		return ret;
 
 	/* Report event to codec after switch has been done */
 	return typec_mux_set(usbss->codec, state);
 }
+
+int wcd939x_usbss_audio_config(bool active)
+{
+	struct wcd939x_usbss *usbss;
+	unsigned int cntl = 0, target_mode;
+	int ret = 0;
+
+	mutex_lock(&wcd939x_usbss_global_lock);
+	usbss = wcd939x_usbss_inst;
+	if (!usbss) {
+		mutex_unlock(&wcd939x_usbss_global_lock);
+		return 0;
+	}
+
+	mutex_lock(&usbss->lock);
+	if (usbss->mode != TYPEC_MODE_AUDIO)
+		goto out_unlock;
+
+	ret = wcd939x_usbss_check_recover(usbss);
+	if (ret)
+		goto out_unlock;
+	if (!usbss->audio_active) {
+		ret = wcd939x_usbss_set(usbss);
+		if (ret)
+			goto out_unlock;
+	}
+
+	target_mode = active ? WCD_USBSS_USB_SS_CNTL_USB_SS_MODE_AATC_ACTIVE :
+			       WCD_USBSS_USB_SS_CNTL_USB_SS_MODE_AATC_ULP;
+	ret = regmap_read(usbss->regmap, WCD_USBSS_USB_SS_CNTL, &cntl);
+	if (ret)
+		goto out_unlock;
+
+	if (FIELD_GET(WCD_USBSS_USB_SS_CNTL_USB_SS_MODE, cntl) == target_mode)
+		goto out_unlock;
+
+	if (active) {
+		regmap_write(usbss->regmap, WCD_USBSS_CP_CTL, 0x82);
+		regmap_write(usbss->regmap, WCD_USBSS_PMP_CLK, 0x10);
+		regmap_update_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
+				   WCD_USBSS_USB_SS_CNTL_USB_SS_MODE,
+				   FIELD_PREP(WCD_USBSS_USB_SS_CNTL_USB_SS_MODE,
+					      WCD_USBSS_USB_SS_CNTL_USB_SS_MODE_AATC_ACTIVE));
+		regmap_write(usbss->regmap, WCD_USBSS_PMP_EN, 0x00);
+		regmap_write(usbss->regmap, WCD_USBSS_CP_CTL, 0xb2);
+		regmap_write(usbss->regmap, WCD_USBSS_LDO_CTL, 0x90);
+	} else {
+		regmap_write(usbss->regmap, WCD_USBSS_LDO_CTL, 0x98);
+		regmap_write(usbss->regmap, WCD_USBSS_PMP_EN, 0x0f);
+		regmap_write(usbss->regmap, WCD_USBSS_CP_CTL, 0x82);
+		regmap_update_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
+				   WCD_USBSS_USB_SS_CNTL_USB_SS_MODE,
+				   FIELD_PREP(WCD_USBSS_USB_SS_CNTL_USB_SS_MODE,
+					      WCD_USBSS_USB_SS_CNTL_USB_SS_MODE_AATC_ULP));
+		regmap_write(usbss->regmap, WCD_USBSS_CP_CTL, 0x02);
+		regmap_write(usbss->regmap, WCD_USBSS_LDO_CTL, 0x9e);
+		regmap_write(usbss->regmap, WCD_USBSS_PMP_CLK, 0x10);
+	}
+	usbss->pa_active = active;
+
+out_unlock:
+	mutex_unlock(&usbss->lock);
+	mutex_unlock(&wcd939x_usbss_global_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(wcd939x_usbss_audio_config);
+
+int wcd939x_usbss_zdet_prepare(bool enable, u8 saved[4])
+{
+	static const unsigned int zdet_regs[4] = {
+		WCD_USBSS_CP_CTL,
+		WCD_USBSS_LDO_CTL,
+		WCD_USBSS_MG1_BIAS,
+		WCD_USBSS_MG2_BIAS,
+	};
+	struct wcd939x_usbss *usbss;
+	unsigned int val;
+	int i, ret = 0;
+
+	mutex_lock(&wcd939x_usbss_global_lock);
+	usbss = wcd939x_usbss_inst;
+	if (!usbss) {
+		mutex_unlock(&wcd939x_usbss_global_lock);
+		return 0;
+	}
+
+	mutex_lock(&usbss->lock);
+	if (usbss->mode != TYPEC_MODE_AUDIO)
+		goto out_unlock;
+
+	if (enable) {
+		for (i = 0; i < 4; i++) {
+			val = 0;
+			regmap_read(usbss->regmap, zdet_regs[i], &val);
+			saved[i] = val;
+		}
+		regmap_write(usbss->regmap, WCD_USBSS_CP_CTL, 0x00);
+		regmap_write(usbss->regmap, WCD_USBSS_LDO_CTL, 0x00);
+		regmap_write(usbss->regmap, WCD_USBSS_MG1_BIAS, 0x0e);
+		regmap_write(usbss->regmap, WCD_USBSS_MG2_BIAS, 0x0e);
+		regmap_clear_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+				  WCD_USBSS_SWITCH_SETTINGS_ENABLE_SENSE_SWITCHES |
+				  WCD_USBSS_SWITCH_SETTINGS_ENABLE_MIC_SWITCHES);
+	} else {
+		regmap_set_bits(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
+				WCD_USBSS_SWITCH_SETTINGS_ENABLE_SENSE_SWITCHES |
+				WCD_USBSS_SWITCH_SETTINGS_ENABLE_MIC_SWITCHES);
+		for (i = 0; i < 4; i++)
+			regmap_write(usbss->regmap, zdet_regs[i], saved[i]);
+	}
+
+out_unlock:
+	mutex_unlock(&usbss->lock);
+	mutex_unlock(&wcd939x_usbss_global_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(wcd939x_usbss_zdet_prepare);
 
 static int wcd939x_usbss_probe(struct i2c_client *client)
 {
@@ -640,58 +1141,7 @@ static int wcd939x_usbss_probe(struct i2c_client *client)
 
 	msleep(20);
 
-	/* Disable standby */
-	ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
-				WCD_USBSS_USB_SS_CNTL_STANDBY_STATE);
-	if (ret)
-		goto err_regulator_disable;
-
-	/* Set manual mode by default */
-	ret = regmap_update_bits(usbss->regmap, WCD_USBSS_FUNCTION_ENABLE,
-				 WCD_USBSS_FUNCTION_ENABLE_SOURCE_SELECT,
-				 FIELD_PREP(WCD_USBSS_FUNCTION_ENABLE_SOURCE_SELECT,
-					    WCD_USBSS_FUNCTION_ENABLE_SOURCE_SELECT_MANUAL));
-	if (ret)
-		goto err_regulator_disable;
-
-	/* Enable dynamic boosting for DP and DN */
-	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_DP_DN_MISC1,
-			      WCD_USBSS_DP_DN_MISC1_DP_PCOMP_2X_DYN_BST_ON_EN |
-			      WCD_USBSS_DP_DN_MISC1_DN_PCOMP_2X_DYN_BST_ON_EN);
-	if (ret)
-		goto err_regulator_disable;
-
-	/* Enable dynamic boosting for MG1 OVP */
-	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_MG1_MISC,
-			      WCD_USBSS_MG1_MISC_PCOMP_2X_DYN_BST_ON_EN);
-	if (ret)
-		goto err_regulator_disable;
-
-	/* Enable dynamic boosting for MG2 OVP */
-	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_MG2_MISC,
-			      WCD_USBSS_MG2_MISC_PCOMP_2X_DYN_BST_ON_EN);
-	if (ret)
-		goto err_regulator_disable;
-
-	/* Write 0xFF to WCD_USBSS_CPLDO_CTL2 */
-	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_CPLDO_CTL2, 0xff);
-	if (ret)
-		goto err_regulator_disable;
-
-	/* Set RCO_EN: WCD_USBSS_USB_SS_CNTL Bit<3> --> 0x0 --> 0x1 */
-	ret = regmap_clear_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
-				WCD_USBSS_USB_SS_CNTL_RCO_EN);
-	if (ret)
-		goto err_regulator_disable;
-
-	ret = regmap_set_bits(usbss->regmap, WCD_USBSS_USB_SS_CNTL,
-			      WCD_USBSS_USB_SS_CNTL_RCO_EN);
-	if (ret)
-		goto err_regulator_disable;
-
-	/* Disable all switches but enable the mux */
-	ret = regmap_write(usbss->regmap, WCD_USBSS_SWITCH_SETTINGS_ENABLE,
-			   WCD_USBSS_SWITCH_SETTINGS_ENABLE_DEVICE_ENABLE);
+	ret = wcd939x_usbss_init_hw(usbss);
 	if (ret)
 		goto err_regulator_disable;
 
@@ -722,6 +1172,10 @@ static int wcd939x_usbss_probe(struct i2c_client *client)
 
 	i2c_set_clientdata(client, usbss);
 
+	mutex_lock(&wcd939x_usbss_global_lock);
+	wcd939x_usbss_inst = usbss;
+	mutex_unlock(&wcd939x_usbss_global_lock);
+
 	return 0;
 
 err_switch_unregister:
@@ -742,6 +1196,11 @@ err_mux_put:
 static void wcd939x_usbss_remove(struct i2c_client *client)
 {
 	struct wcd939x_usbss *usbss = i2c_get_clientdata(client);
+
+	mutex_lock(&wcd939x_usbss_global_lock);
+	if (wcd939x_usbss_inst == usbss)
+		wcd939x_usbss_inst = NULL;
+	mutex_unlock(&wcd939x_usbss_global_lock);
 
 	typec_mux_unregister(usbss->mux);
 	typec_switch_unregister(usbss->sw);
