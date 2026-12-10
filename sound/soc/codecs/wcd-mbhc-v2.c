@@ -292,7 +292,7 @@ static void wcd_micbias_disable(struct wcd_mbhc *mbhc)
 static void wcd_mbhc_report_plug_removal(struct wcd_mbhc *mbhc,
 					 enum snd_jack_types jack_type)
 {
-	mbhc->hph_status &= ~jack_type;
+	mbhc->hph_status &= ~(jack_type | SND_JACK_HEADSET | SND_JACK_LINEOUT);
 	/*
 	 * cancel possibly scheduled btn work and
 	 * report release if we reported button press
@@ -363,6 +363,23 @@ static void wcd_mbhc_report_plug_insertion(struct wcd_mbhc *mbhc,
 	if (!is_pa_on) {
 		wcd_mbhc_compute_impedance(mbhc);
 		if ((mbhc->zl > mbhc->cfg->linein_th) &&
+		    (mbhc->zr > mbhc->cfg->linein_th) &&
+		    (jack_type == SND_JACK_HEADPHONE) &&
+		    mbhc->cfg->typec_analog_mux &&
+		    mbhc->cfg->swap_gnd_mic) {
+			/*
+			 * Passive Type-C audio adapters pull both CC lines down,
+			 * so CC cannot detect plug flip. If both channels look
+			 * open, AGND may be on the opposite SBU pin; flip once
+			 * and re-measure.
+			 */
+			if (mbhc->cfg->swap_gnd_mic(mbhc->component)) {
+				msleep(20);
+				wcd_mbhc_compute_impedance(mbhc);
+			}
+		}
+		if (!mbhc->cfg->typec_analog_mux &&
+		    (mbhc->zl > mbhc->cfg->linein_th) &&
 		    (mbhc->zr > mbhc->cfg->linein_th) &&
 		    (jack_type == SND_JACK_HEADPHONE)) {
 			jack_type = SND_JACK_LINEOUT;
@@ -545,8 +562,11 @@ static void mbhc_plug_detect_fn(struct work_struct *work)
 		wcd_mbhc_write_field(mbhc, WCD_MBHC_BTN_ISRC_CTL, 0);
 		mbhc->extn_cable_hph_rem = false;
 
-		if (mbhc->current_plug == MBHC_PLUG_TYPE_NONE)
+		if (mbhc->current_plug == MBHC_PLUG_TYPE_NONE) {
+			if (mbhc->cfg->typec_analog_mux && mbhc->mbhc_cb->clk_setup)
+				mbhc->mbhc_cb->clk_setup(component, false);
 			goto exit;
+		}
 
 		mbhc->is_btn_press = false;
 		switch (mbhc->current_plug) {
@@ -574,6 +594,8 @@ static void mbhc_plug_detect_fn(struct work_struct *work)
 		wcd_mbhc_write_field(mbhc, WCD_MBHC_ELECT_DETECTION_TYPE, 1);
 		wcd_mbhc_write_field(mbhc, WCD_MBHC_ELECT_SCHMT_ISRC, 0);
 		wcd_mbhc_report_plug(mbhc, 0, jack_type);
+		if (mbhc->cfg->typec_analog_mux && mbhc->mbhc_cb->clk_setup)
+			mbhc->mbhc_cb->clk_setup(component, false);
 	}
 
 exit:
@@ -597,13 +619,13 @@ int wcd_mbhc_typec_report_unplug(struct wcd_mbhc *mbhc)
 	if (!mbhc || !mbhc->cfg->typec_analog_mux)
 		return -EINVAL;
 
-	if (mbhc->mbhc_cb->clk_setup)
-		mbhc->mbhc_cb->clk_setup(mbhc->component, false);
-
+	/* Stop any in-flight detection before USBSS disconnect skews ADC reads. */
+	mbhc->hs_detect_work_stop = true;
 	wcd_mbhc_write_field(mbhc, WCD_MBHC_L_DET_EN, 0);
 	wcd_mbhc_write_field(mbhc, WCD_MBHC_MECH_DETECTION_TYPE, 0);
 
 	schedule_work(&mbhc->mbhc_plug_detect_work);
+	flush_work(&mbhc->mbhc_plug_detect_work);
 
 	return 0;
 }
@@ -616,6 +638,8 @@ int wcd_mbhc_typec_report_plug(struct wcd_mbhc *mbhc)
 
 	if (mbhc->mbhc_cb->clk_setup)
 		mbhc->mbhc_cb->clk_setup(mbhc->component, true);
+	/* USB-C reports insertion explicitly, independent of the last edge. */
+	wcd_mbhc_write_field(mbhc, WCD_MBHC_MECH_DETECTION_TYPE, 1);
 	wcd_mbhc_write_field(mbhc, WCD_MBHC_L_DET_EN, 1);
 
 	schedule_work(&mbhc->mbhc_plug_detect_work);
@@ -1173,6 +1197,10 @@ static void wcd_correct_swch_plug(struct work_struct *work)
 	/* Mask ADC COMPLETE interrupt */
 	disable_irq_nosync(mbhc->intr_ids->mbhc_hs_ins_intr);
 
+	/* Allow USBSS analog switches and MIC_BIAS_2 to settle before checking. */
+	if (mbhc->cfg->typec_analog_mux)
+		msleep(50);
+
 	/* Check for cross connection */
 	do {
 		cross_conn = wcd_check_cross_conn(mbhc);
@@ -1189,6 +1217,15 @@ static void wcd_correct_swch_plug(struct work_struct *work)
 	/* Find plug type */
 	output_mv = wcd_measure_adc_continuous(mbhc);
 	plug_type = wcd_mbhc_get_plug_from_adc(mbhc, output_mv);
+	/*
+	 * On Type-C analog audio, insertion is signaled by UCSI after the plug
+	 * is already seated. Skip the 3-second polling loop once a valid plug
+	 * is detected so ADC polling never overlaps with headphone PA playback.
+	 */
+	if (mbhc->cfg->typec_analog_mux &&
+	    (plug_type == MBHC_PLUG_TYPE_HEADPHONE ||
+	     plug_type == MBHC_PLUG_TYPE_HEADSET))
+		goto report_plug;
 
 	/*
 	 * Report plug type if it is either headset or headphone
@@ -1252,6 +1289,10 @@ correct_plug_type:
 			} else if (!cross_conn) { /* no cross connection */
 				pt_gnd_mic_swap_cnt = 0;
 				plug_type = wcd_mbhc_get_plug_from_adc(mbhc, output_mv);
+				if (mbhc->cfg->typec_analog_mux &&
+				    (plug_type == MBHC_PLUG_TYPE_HEADPHONE ||
+				     plug_type == MBHC_PLUG_TYPE_HEADSET))
+					break;
 				continue;
 			} else /* Error if (cross_conn < 0) */
 				continue;
@@ -1270,6 +1311,7 @@ correct_plug_type:
 			plug_type = MBHC_PLUG_TYPE_HIGH_HPH;
 	}
 
+report_plug:
 	wcd_mbhc_bcs_enable(mbhc, plug_type, true);
 
 	if (plug_type == MBHC_PLUG_TYPE_HIGH_HPH) {
@@ -1281,6 +1323,10 @@ correct_plug_type:
 
 	wcd_mbhc_write_field(mbhc, WCD_MBHC_ADC_MODE, 0);
 	wcd_mbhc_write_field(mbhc, WCD_MBHC_ADC_EN, 0);
+	if (mbhc->hs_detect_work_stop) {
+		wcd_micbias_disable(mbhc);
+		goto exit;
+	}
 	wcd_mbhc_find_plug_and_report(mbhc, plug_type);
 
 	/*
