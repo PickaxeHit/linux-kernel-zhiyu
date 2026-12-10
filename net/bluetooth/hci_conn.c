@@ -501,6 +501,66 @@ bool hci_setup_sync(struct hci_conn *conn, __u16 handle)
 	return hci_setup_sync_conn(conn, handle);
 }
 
+void hci_enhanced_accept_sync_conn(struct hci_conn *conn, u16 setting)
+{
+	struct hci_cp_enhanced_accept_sync_conn cp;
+
+	memset(&cp, 0x00, sizeof(cp));
+
+	bacpy(&cp.bdaddr, &conn->dst);
+	cp.tx_bandwidth = cpu_to_le32(0x00001f40);
+	cp.rx_bandwidth = cpu_to_le32(0x00001f40);
+	cp.tx_codec_frame_size = cpu_to_le16(60);
+	cp.rx_codec_frame_size = cpu_to_le16(60);
+	cp.in_coded_data_size = cpu_to_le16(16);
+	cp.out_coded_data_size = cpu_to_le16(16);
+	cp.in_pcm_data_format = 2;
+	cp.out_pcm_data_format = 2;
+	cp.in_pcm_sample_payload_msb_pos = 0;
+	cp.out_pcm_sample_payload_msb_pos = 0;
+	cp.in_data_path = conn->codec.data_path;
+	cp.out_data_path = conn->codec.data_path;
+	cp.pkt_type = cpu_to_le16(conn->pkt_type);
+
+	switch (setting & SCO_AIRMODE_MASK) {
+	case SCO_AIRMODE_TRANSP:
+		cp.tx_coding_format.id = 0x03;
+		cp.rx_coding_format.id = 0x03;
+		cp.in_bandwidth = cpu_to_le32(0x00001f40);
+		cp.out_bandwidth = cpu_to_le32(0x00001f40);
+		cp.in_coding_format.id = 0x03;
+		cp.out_coding_format.id = 0x03;
+		if (conn->codec.data_path) {
+			cp.in_transport_unit_size = 1;
+			cp.out_transport_unit_size = 1;
+		}
+		if (conn->pkt_type & ESCO_2EV3)
+			cp.max_latency = cpu_to_le16(0x0008);
+		else
+			cp.max_latency = cpu_to_le16(0x000D);
+		cp.retrans_effort = 0x02;
+		break;
+	case SCO_AIRMODE_CVSD:
+	default:
+		cp.tx_coding_format.id = 0x02;
+		cp.rx_coding_format.id = 0x02;
+		cp.in_bandwidth = cpu_to_le32(16000);
+		cp.out_bandwidth = cpu_to_le32(16000);
+		cp.in_coding_format.id = 0x04;
+		cp.out_coding_format.id = 0x04;
+		if (conn->codec.data_path) {
+			cp.in_transport_unit_size = 16;
+			cp.out_transport_unit_size = 16;
+		}
+		cp.max_latency = cpu_to_le16(0xffff);
+		cp.retrans_effort = 0xff;
+		break;
+	}
+
+	hci_send_cmd(conn->hdev, HCI_OP_ENHANCED_ACCEPT_SYNC_CONN,
+		     sizeof(cp), &cp);
+}
+
 struct le_conn_update_data {
 	struct hci_conn *conn;
 	u16	min;
