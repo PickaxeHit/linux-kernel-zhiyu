@@ -27,6 +27,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/usb/typec_mux.h>
 #include <linux/usb/typec_altmode.h>
+#include <linux/soc/qcom/wcd939x-usbss.h>
 
 #include "wcd-clsh-v2.h"
 #include "wcd-common.h"
@@ -187,6 +188,9 @@ struct wcd939x_priv {
 	enum typec_orientation typec_orientation;
 	unsigned long typec_mode;
 	struct typec_switch *typec_switch;
+	/* Serialize accessory events with jack registration. */
+	struct mutex typec_lock;
+	bool typec_jack_ready;
 #endif /* CONFIG_TYPEC */
 	/* mbhc module */
 	struct wcd_mbhc *wcd_mbhc;
@@ -492,6 +496,8 @@ static int wcd939x_codec_enable_rxclk(struct snd_soc_dapm_widget *w,
 					      WCD939X_CDC_ANA_CLK_CTL_ANA_RX_CLK_EN, false);
 
 		snd_soc_component_write_field(component, WCD939X_ANA_RX_SUPPLIES,
+					      WCD939X_RX_SUPPLIES_REGULATOR_MODE, false);
+		snd_soc_component_write_field(component, WCD939X_ANA_RX_SUPPLIES,
 					      WCD939X_RX_SUPPLIES_RX_BIAS_ENABLE, false);
 
 		break;
@@ -642,6 +648,19 @@ static int wcd939x_codec_ear_dac_event(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+static bool wcd939x_usbss_has_active_audio(struct wcd939x_priv *wcd939x)
+{
+	if (!wcd939x->component)
+		return false;
+
+	if (snd_soc_component_read(wcd939x->component, WCD939X_ANA_HPH) &
+	    (WCD939X_HPH_HPHL_ENABLE | WCD939X_HPH_HPHR_ENABLE))
+		return true;
+
+	/* ADC2 (shift 1) carries the Type-C headset microphone (AMIC2). */
+	return test_bit(1, &wcd939x->status_mask);
+}
+
 static int wcd939x_codec_enable_hphr_pa(struct snd_soc_dapm_widget *w,
 					struct snd_kcontrol *kcontrol,
 					int event)
@@ -658,7 +677,11 @@ static int wcd939x_codec_enable_hphr_pa(struct snd_soc_dapm_widget *w,
 
 		wcd_clsh_ctrl_set_state(wcd939x->clsh_info, WCD_CLSH_EVENT_PRE_DAC,
 					WCD_CLSH_STATE_HPHR, hph_mode);
-		wcd_clsh_set_hph_mode(wcd939x->clsh_info, CLS_H_HIFI);
+		if (hph_mode == CLS_AB || hph_mode == CLS_AB_HIFI ||
+		    hph_mode == CLS_AB_LP || hph_mode == CLS_AB_LOHIFI)
+			snd_soc_component_write_field(component, WCD939X_ANA_RX_SUPPLIES,
+						      WCD939X_RX_SUPPLIES_REGULATOR_MODE,
+						      true);
 
 		if (hph_mode == CLS_H_LP || hph_mode == CLS_H_LOHIFI || hph_mode == CLS_H_ULP)
 			snd_soc_component_write_field(component,
@@ -667,6 +690,9 @@ static int wcd939x_codec_enable_hphr_pa(struct snd_soc_dapm_widget *w,
 		if (hph_mode == CLS_H_LOHIFI)
 			snd_soc_component_write_field(component, WCD939X_ANA_HPH,
 						       WCD939X_HPH_PWR_LEVEL, 0);
+
+		if (wcd939x->typec_analog_mux)
+			wcd939x_usbss_audio_config(true);
 
 		snd_soc_component_write_field(component, WCD939X_FLYBACK_VNEG_CTRL_4,
 					      WCD939X_VNEG_CTRL_4_ILIM_SEL, 0xd);
@@ -703,11 +729,6 @@ static int wcd939x_codec_enable_hphr_pa(struct snd_soc_dapm_widget *w,
 		}
 		snd_soc_component_write_field(component, WCD939X_HPH_NEW_INT_TIMER1,
 					      WCD939X_TIMER1_AUTOCHOP_TIMER_CTL_EN, true);
-		if (hph_mode == CLS_AB || hph_mode == CLS_AB_HIFI ||
-		    hph_mode == CLS_AB_LP || hph_mode == CLS_AB_LOHIFI)
-			snd_soc_component_write_field(component, WCD939X_ANA_RX_SUPPLIES,
-						      WCD939X_RX_SUPPLIES_REGULATOR_MODE,
-						      true);
 
 		enable_irq(wcd939x->hphr_pdm_wd_int);
 		break;
@@ -751,6 +772,10 @@ static int wcd939x_codec_enable_hphr_pa(struct snd_soc_dapm_widget *w,
 		snd_soc_component_write_field(component, WCD939X_DIGITAL_PDM_WD_CTL1,
 					      WCD939X_PDM_WD_CTL1_PDM_WD_EN, 0);
 
+		if (wcd939x->typec_analog_mux &&
+		    !wcd939x_usbss_has_active_audio(wcd939x))
+			wcd939x_usbss_audio_config(false);
+
 		wcd_clsh_ctrl_set_state(wcd939x->clsh_info, WCD_CLSH_EVENT_POST_PA,
 					WCD_CLSH_STATE_HPHR, hph_mode);
 		if (wcd939x->ldoh)
@@ -780,7 +805,11 @@ static int wcd939x_codec_enable_hphl_pa(struct snd_soc_dapm_widget *w,
 						      WCD939X_MODE_LDOH_EN, true);
 		wcd_clsh_ctrl_set_state(wcd939x->clsh_info, WCD_CLSH_EVENT_PRE_DAC,
 					WCD_CLSH_STATE_HPHL, hph_mode);
-		wcd_clsh_set_hph_mode(wcd939x->clsh_info, CLS_H_HIFI);
+		if (hph_mode == CLS_AB || hph_mode == CLS_AB_HIFI ||
+		    hph_mode == CLS_AB_LP || hph_mode == CLS_AB_LOHIFI)
+			snd_soc_component_write_field(component, WCD939X_ANA_RX_SUPPLIES,
+						      WCD939X_RX_SUPPLIES_REGULATOR_MODE,
+						      true);
 
 		if (hph_mode == CLS_H_LP || hph_mode == CLS_H_LOHIFI || hph_mode == CLS_H_ULP)
 			snd_soc_component_write_field(component,
@@ -790,6 +819,9 @@ static int wcd939x_codec_enable_hphl_pa(struct snd_soc_dapm_widget *w,
 		if (hph_mode == CLS_H_LOHIFI)
 			snd_soc_component_write_field(component, WCD939X_ANA_HPH,
 						       WCD939X_HPH_PWR_LEVEL, 0);
+
+		if (wcd939x->typec_analog_mux)
+			wcd939x_usbss_audio_config(true);
 
 		snd_soc_component_write_field(component, WCD939X_FLYBACK_VNEG_CTRL_4,
 					      WCD939X_VNEG_CTRL_4_ILIM_SEL, 0xd);
@@ -825,11 +857,6 @@ static int wcd939x_codec_enable_hphl_pa(struct snd_soc_dapm_widget *w,
 		}
 		snd_soc_component_write_field(component, WCD939X_HPH_NEW_INT_TIMER1,
 					      WCD939X_TIMER1_AUTOCHOP_TIMER_CTL_EN, true);
-		if (hph_mode == CLS_AB || hph_mode == CLS_AB_HIFI ||
-		    hph_mode == CLS_AB_LP || hph_mode == CLS_AB_LOHIFI)
-			snd_soc_component_write_field(component, WCD939X_ANA_RX_SUPPLIES,
-						      WCD939X_RX_SUPPLIES_REGULATOR_MODE,
-						      true);
 		enable_irq(wcd939x->hphl_pdm_wd_int);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
@@ -869,6 +896,9 @@ static int wcd939x_codec_enable_hphl_pa(struct snd_soc_dapm_widget *w,
 					      WCD939X_HPH_HPHL_REF_ENABLE, false);
 		snd_soc_component_write_field(component, WCD939X_DIGITAL_PDM_WD_CTL0,
 					      WCD939X_PDM_WD_CTL0_PDM_WD_EN, 0);
+		if (wcd939x->typec_analog_mux &&
+		    !wcd939x_usbss_has_active_audio(wcd939x))
+			wcd939x_usbss_audio_config(false);
 		wcd_clsh_ctrl_set_state(wcd939x->clsh_info, WCD_CLSH_EVENT_POST_PA,
 					WCD_CLSH_STATE_HPHL, hph_mode);
 		if (wcd939x->ldoh)
@@ -1093,6 +1123,8 @@ static int wcd939x_codec_enable_adc(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
+		if (wcd939x->typec_analog_mux && w->shift == 1)
+			wcd939x_usbss_audio_config(true);
 		snd_soc_component_write_field(component, WCD939X_DIGITAL_CDC_ANA_CLK_CTL,
 					      WCD939X_CDC_ANA_CLK_CTL_ANA_TX_CLK_EN, true);
 		snd_soc_component_write_field(component, WCD939X_DIGITAL_CDC_ANA_CLK_CTL,
@@ -1108,6 +1140,9 @@ static int wcd939x_codec_enable_adc(struct snd_soc_dapm_widget *w,
 					      WCD939X_CDC_ANA_CLK_CTL_ANA_TX_CLK_EN,
 					      false);
 		clear_bit(w->shift, &wcd939x->status_mask);
+		if (wcd939x->typec_analog_mux && w->shift == 1 &&
+		    !wcd939x_usbss_has_active_audio(wcd939x))
+			wcd939x_usbss_audio_config(false);
 		break;
 	}
 
@@ -2166,7 +2201,11 @@ static void wcd939x_wcd_mbhc_calc_impedance(struct snd_soc_component *component,
 	unsigned int reg0, reg1, reg2, reg3, reg4;
 	int z_mono, z_diff1, z_diff2;
 	bool is_fsm_disable = false;
+	u8 usbss_saved[4] = {};
 	s32 z1l, z1r, z1ls;
+
+	if (wcd939x->typec_analog_mux)
+		wcd939x_usbss_zdet_prepare(true, usbss_saved);
 
 	reg0 = snd_soc_component_read(component, WCD939X_ANA_MBHC_BTN5);
 	reg1 = snd_soc_component_read(component, WCD939X_ANA_MBHC_BTN6);
@@ -2272,13 +2311,17 @@ static void wcd939x_wcd_mbhc_calc_impedance(struct snd_soc_component *component,
 		wcd_mbhc_set_hph_type(wcd939x->wcd_mbhc, WCD_MBHC_HPH_MONO);
 	}
 
-	/* Enable surge protection again after impedance detection */
-	snd_soc_component_write_field(component, WCD939X_HPH_SURGE_EN,
-				      WCD939X_EN_EN_SURGE_PROTECTION_HPHR, true);
-	snd_soc_component_write_field(component, WCD939X_HPH_SURGE_EN,
-				      WCD939X_EN_EN_SURGE_PROTECTION_HPHL, true);
-
 zdet_complete:
+	if (wcd939x->typec_analog_mux) {
+		wcd939x_usbss_zdet_prepare(false, usbss_saved);
+	} else {
+		/* Enable surge protection again after impedance detection */
+		snd_soc_component_write_field(component, WCD939X_HPH_SURGE_EN,
+					      WCD939X_EN_EN_SURGE_PROTECTION_HPHR, true);
+		snd_soc_component_write_field(component, WCD939X_HPH_SURGE_EN,
+					      WCD939X_EN_EN_SURGE_PROTECTION_HPHL, true);
+	}
+
 	snd_soc_component_write(component, WCD939X_ANA_MBHC_BTN5, reg0);
 	snd_soc_component_write(component, WCD939X_ANA_MBHC_BTN6, reg1);
 	snd_soc_component_write(component, WCD939X_ANA_MBHC_BTN7, reg2);
@@ -2321,10 +2364,11 @@ static void wcd939x_mbhc_gnd_det_ctrl(struct snd_soc_component *component,
 static void wcd939x_mbhc_hph_pull_down_ctrl(struct snd_soc_component *component,
 					    bool enable)
 {
+	/* Match vendor MBHC behavior: keep HPH pull-down switches disabled. */
 	snd_soc_component_write_field(component, WCD939X_HPH_PA_CTL2,
-				      WCD939X_PA_CTL2_HPHPA_GND_R, enable);
+				      WCD939X_PA_CTL2_HPHPA_GND_R, false);
 	snd_soc_component_write_field(component, WCD939X_HPH_PA_CTL2,
-				      WCD939X_PA_CTL2_HPHPA_GND_L, enable);
+				      WCD939X_PA_CTL2_HPHPA_GND_L, false);
 }
 
 static void wcd939x_mbhc_moisture_config(struct snd_soc_component *component)
@@ -2979,6 +3023,33 @@ static int wcd939x_soc_codec_probe(struct snd_soc_component *component)
 	if (ret < 0)
 		return ret;
 
+	{
+		unsigned int id1 = 0, status1 = 0, version;
+
+		regmap_read(wcd939x->regmap, WCD939X_DIGITAL_CHIP_ID1, &id1);
+		regmap_read(wcd939x->regmap, WCD939X_EAR_STATUS_REG_1, &status1);
+
+		if (id1 == CHIPID_WCD939X_VER_MAJOR_1)
+			version = ((status1 & CHIPID_WCD939X_VER_MINOR_1) ?
+				   WCD939X_VERSION_1_1 : WCD939X_VERSION_1_0);
+		else
+			version = WCD939X_VERSION_2_0;
+
+		dev_dbg(dev, "wcd939x version: %s\n", version_to_str(version));
+
+		if (version != WCD939X_VERSION_1_0) {
+			regmap_write(wcd939x->regmap, WCD939X_BIAS_VBG_FINE_ADJ, 0xa5);
+			regmap_write(wcd939x->regmap, WCD939X_FLYBACK_NEW_CTRL_2, 0x00);
+			regmap_write(wcd939x->regmap, WCD939X_FLYBACK_NEW_CTRL_3, 0x00);
+			regmap_write(wcd939x->regmap, WCD939X_FLYBACK_NEW_CTRL_4, 0x44);
+			regmap_write(wcd939x->regmap, WCD939X_HPH_NEW_INT_PA_GAIN_CTL_R, 0x80);
+			if (version == WCD939X_VERSION_2_0)
+				regmap_update_bits(wcd939x->regmap,
+						   WCD939X_DIGITAL_INTR_MASK_2,
+						   0x3e, 0x3e);
+		}
+	}
+
 	wcd939x->variant = snd_soc_component_read_field(component,
 							WCD939X_DIGITAL_EFUSE_REG_0,
 							WCD939X_EFUSE_REG_0_WCD939X_ID);
@@ -3097,13 +3168,24 @@ static int wcd939x_codec_set_jack(struct snd_soc_component *comp,
 				  struct snd_soc_jack *jack, void *data)
 {
 	struct wcd939x_priv *wcd = dev_get_drvdata(comp->dev);
+	int ret = 0;
 
+#if IS_ENABLED(CONFIG_TYPEC)
+	mutex_lock(&wcd->typec_lock);
+#endif
 	if (jack)
-		return wcd_mbhc_start(wcd->wcd_mbhc, &wcd->mbhc_cfg, jack);
+		ret = wcd_mbhc_start(wcd->wcd_mbhc, &wcd->mbhc_cfg, jack);
+	else
+		wcd_mbhc_stop(wcd->wcd_mbhc);
 
-	wcd_mbhc_stop(wcd->wcd_mbhc);
+#if IS_ENABLED(CONFIG_TYPEC)
+	wcd->typec_jack_ready = jack && !ret;
+	if (wcd->typec_jack_ready && wcd->typec_mode == TYPEC_MODE_AUDIO)
+		wcd_mbhc_typec_report_plug(wcd->wcd_mbhc);
+	mutex_unlock(&wcd->typec_lock);
+#endif
 
-	return 0;
+	return ret;
 }
 
 static const struct snd_soc_component_driver soc_codec_dev_wcd939x = {
@@ -3136,21 +3218,25 @@ static int wcd939x_typec_mux_set(struct typec_mux_dev *mux,
 				 struct typec_mux_state *state)
 {
 	struct wcd939x_priv *wcd939x = typec_mux_get_drvdata(mux);
-	unsigned int previous_mode = wcd939x->typec_mode;
+	unsigned long previous_mode;
+	bool jack_ready;
+	int ret = 0;
 
-	if (!wcd939x->wcd_mbhc)
-		return -EINVAL;
+	mutex_lock(&wcd939x->typec_lock);
+	previous_mode = wcd939x->typec_mode;
+	wcd939x->typec_mode = state->mode;
+	jack_ready = wcd939x->typec_jack_ready;
+	mutex_unlock(&wcd939x->typec_lock);
 
-	if (wcd939x->typec_mode != state->mode) {
-		wcd939x->typec_mode = state->mode;
-
-		if (wcd939x->typec_mode == TYPEC_MODE_AUDIO)
-			return wcd_mbhc_typec_report_plug(wcd939x->wcd_mbhc);
-		else if (previous_mode == TYPEC_MODE_AUDIO)
-			return wcd_mbhc_typec_report_unplug(wcd939x->wcd_mbhc);
+	if (jack_ready && previous_mode != state->mode) {
+		if (state->mode == TYPEC_MODE_AUDIO) {
+			ret = wcd_mbhc_typec_report_plug(wcd939x->wcd_mbhc);
+		} else if (previous_mode == TYPEC_MODE_AUDIO) {
+			ret = wcd_mbhc_typec_report_unplug(wcd939x->wcd_mbhc);
+		}
 	}
 
-	return 0;
+	return ret;
 }
 #endif /* CONFIG_TYPEC */
 
@@ -3298,7 +3384,6 @@ static struct snd_soc_dai_driver wcd939x_dais[] = {
 static int wcd939x_bind(struct device *dev)
 {
 	struct wcd939x_priv *wcd939x = dev_get_drvdata(dev);
-	unsigned int version, id1, status1;
 	int ret;
 
 #if IS_ENABLED(CONFIG_TYPEC)
@@ -3384,17 +3469,6 @@ static int wcd939x_bind(struct device *dev)
 	wcd939x->sdw_priv[AIF1_CAP]->slave_irq = wcd939x->virq;
 
 	wcd939x_set_micbias_data(dev, wcd939x);
-
-	/* Check WCD9395 version */
-	regmap_read(wcd939x->regmap, WCD939X_DIGITAL_CHIP_ID1, &id1);
-	regmap_read(wcd939x->regmap, WCD939X_EAR_STATUS_REG_1, &status1);
-
-	if (id1 == CHIPID_WCD939X_VER_MAJOR_1)
-		version = ((status1 & CHIPID_WCD939X_VER_MINOR_1) ? WCD939X_VERSION_1_1 : WCD939X_VERSION_1_0);
-	else
-		version = WCD939X_VERSION_2_0;
-
-	dev_dbg(dev, "wcd939x version: %s\n", version_to_str(version));
 
 	ret = snd_soc_register_component(dev, &soc_codec_dev_wcd939x,
 					 wcd939x_dais, ARRAY_SIZE(wcd939x_dais));
@@ -3547,6 +3621,9 @@ static int wcd939x_probe(struct platform_device *pdev)
 
 	dev_set_drvdata(dev, wcd939x);
 	mutex_init(&wcd939x->micb_lock);
+#if IS_ENABLED(CONFIG_TYPEC)
+	mutex_init(&wcd939x->typec_lock);
+#endif
 	wcd939x->common.dev = dev;
 	wcd939x->common.max_bias = 4;
 
