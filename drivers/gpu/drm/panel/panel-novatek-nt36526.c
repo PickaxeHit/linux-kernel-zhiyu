@@ -42,7 +42,8 @@ struct nt36526 {
 	struct drm_dsc_config dsc;
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data *supplies;
-	bool powered;			/* rails up, panel initialised */
+	bool powered;			/* supplies enabled */
+	bool asleep;			/* completed the DCS off sequence */
 	/* Last mode the panel was initialised with, to tell a mode
 	 * switch (needs the init sequence) from a DPMS wake.
 	 */
@@ -167,7 +168,7 @@ static void nt36526_reset(struct nt36526 *ctx)
 static bool keep_power_on_unprepare;
 module_param(keep_power_on_unprepare, bool, 0644);
 MODULE_PARM_DESC(keep_power_on_unprepare,
-		 "Keep panel/touch supplies up on unprepare (default 1)");
+		 "Keep panel/touch supplies up on unprepare (default 0)");
 /*
  * Blank/unblank strategy, selectable at runtime for bring-up:
  *   0 = stock behaviour: keep the panel powered, send nothing on blank and do
@@ -202,7 +203,7 @@ static int nt36526_prepare(struct drm_panel *panel)
 	 * power cycle -- pulsing the shared reset line would take the touch
 	 * controller down with it.  The touch driver re-downloads its own
 	 * firmware when it notices the panel reconfigured. */
-	if (ctx->powered && keep_power_on_unprepare) {
+	if (ctx->powered) {
 		const struct drm_display_mode *mode = nt36526_current_mode(ctx);
 		bool mode_changed = !ctx->last_mode_valid ||
 			!drm_mode_equal(mode, &ctx->last_mode);
@@ -213,12 +214,13 @@ static int nt36526_prepare(struct drm_panel *panel)
 		 * panel or it keeps running with the old internal frame rate and
 		 * the picture tears.
 		 */
-		if (blank_mode == 0 && !mode_changed)
+		if (!ctx->asleep && blank_mode == 0 && !mode_changed)
 			return 0;
 
 		ret = ctx->panel_info->init_sequence(ctx, mode);
 		if (ret < 0)
 			return ret;
+		ctx->asleep = false;
 		ctx->last_mode = *mode;
 		ctx->last_mode_valid = true;
 		return 0;
@@ -293,35 +295,33 @@ static int nt36526_off(struct nt36526 *ctx)
 
 	ret = dsi_ctx.accum_err;
 	dsi->mode_flags = mode_flags;
+	ctx->asleep = !ret;
 
 	return ret;
 }
 
-/* The touch controller lives on the same die and shares the panel's reset and
- * supplies.  Cutting them on unprepare kills the touch controller (and on the
- * vendor kernel the panel is deliberately kept powered when touch wakeup is
- * enabled).  Keep both rails up: the DRM stops the video and the backlight is
- * turned off by the DRM, which is enough for a blank screen. */
 static int nt36526_unprepare(struct drm_panel *panel)
 {
 	struct nt36526 *ctx = to_nt36526(panel);
 	struct device *dev = &ctx->dsi[0]->dev;
 	int ret;
 
-
-	if (keep_power_on_unprepare) {
-		ctx->powered = true;
+	if (!ctx->powered || keep_power_on_unprepare)
 		return 0;
-	}
 
-	pr_debug("[OFF] nt36526_unprepare -> power off\n");
-	ret = nt36526_off(ctx);
-	if (ret < 0)
-		dev_err(dev, "Failed to un-initialize panel: %d\n", ret);
+	/* disable() normally sent the sequence while video was still running.
+	 * Fall back here if it was skipped or the transfer failed.
+	 */
+	if (!ctx->asleep) {
+		ret = nt36526_off(ctx);
+		if (ret < 0)
+			dev_err(dev, "Failed to un-initialize panel: %d\n", ret);
+	}
 
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	nt36526_power_off(ctx);
 	ctx->powered = false;
+	ctx->asleep = false;
 
 	return 0;
 }
@@ -358,20 +358,26 @@ static int nt36526_get_modes(struct drm_panel *panel,
 static int nt36526_disable(struct drm_panel *panel)
 {
 	struct nt36526 *ctx = to_nt36526(panel);
+	int ret;
 
 	/*
 	 * The DSI video stream stops right after this callback, so put the panel
 	 * to sleep here while DCS writes still reach it: the vendor off-sequence
-	 * is display-off (0x28), delay, sleep-in (0x10).  Rails and reset stay up
-	 * because the touch controller shares them; unprepare() keeps them on.
+	 * is display-off (0x28), delay, sleep-in (0x10).  Leave reset and power
+	 * sequencing to unprepare() after the touch follower has stopped.
 	 *
 	 * Without this the panel is left awake with no video stream, its PLL/DFR
 	 * loses lock and the next unblank never resynchronises (black screen).
 	 */
-	if (!ctx->powered || blank_mode != 1)
+	if (!ctx->powered || ctx->asleep || blank_mode != 1)
 		return 0;
 
-	return nt36526_off(ctx);
+	/* DRM must still mark the panel disabled so the backlight can resume. */
+	ret = nt36526_off(ctx);
+	if (ret < 0)
+		dev_warn(panel->dev, "Failed to put panel to sleep: %d\n", ret);
+
+	return 0;
 }
 
 static int nt36526_enable(struct drm_panel *panel)
