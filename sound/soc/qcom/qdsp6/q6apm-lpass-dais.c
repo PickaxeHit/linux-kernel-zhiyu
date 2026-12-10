@@ -305,11 +305,23 @@ static int be_graph_id = 0;
 module_param(be_graph_id, int, 0644);
 MODULE_PARM_DESC(be_graph_id, "graph-info id for backend DAIs (-1 = DAI index)");
 
+/* The headphone backend is part of the MultiMedia2 graph. */
+#define ZHIYU_HEADPHONE_GRAPH_ID 1
+
+static bool q6apm_is_zhiyu_headphone_dai(struct snd_soc_dai *dai)
+{
+	return dai->id == RX_CODEC_DMA_RX_0 &&
+	       of_device_is_compatible(dai->component->card->dev->of_node,
+				       "qcom,sm8750-sndcard");
+}
+
 static int q6apm_lpass_dai_graph_id(struct snd_soc_dai *dai)
 {
 	/* DP uses its own backend graph, independent of the speaker override. */
 	if (dai->id == DISPLAY_PORT_RX_0)
 		return dai->id;
+	if (q6apm_is_zhiyu_headphone_dai(dai))
+		return ZHIYU_HEADPHONE_GRAPH_ID;
 
 	return be_graph_id >= 0 ? be_graph_id : dai->id;
 }
@@ -456,6 +468,10 @@ static int q6apm_lpass_dai_trigger(struct snd_pcm_substream *substream, int cmd,
 		     !dai_data->graph[dai->id]))
 			return -EPIPE;
 
+		/* MultiMedia2 starts the shared headphone graph. */
+		if (q6apm_is_zhiyu_headphone_dai(dai))
+			break;
+
 		if (!dai_data->is_port_started[dai->id]) {
 			if ((be_start_mode == 0 || be_start_mode == 3) &&
 			    dai_data->graph[dai->id] &&
@@ -519,7 +535,7 @@ static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct s
 	}
 
 	/*
-	 * Single-graph capture: the codec-DMA device sub-graph is part of the
+	 * For capture and the headphones the codec-DMA device sub-graph is part of the
 	 * frontend graph, so push its module configuration through that graph
 	 * here (hw_params has already filled in the wire format, which is what
 	 * becomes PARAM_ID_CODEC_DMA_INTF_CFG) and leave GRAPH_PREPARE and
@@ -530,15 +546,16 @@ static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct s
 	 * cross-sub-graph connection is handed to the DSP - with both sub-graphs
 	 * present in the payload, which is what the device sub-graph needs.
 	 */
-	if (capture_be_graph_id >= 0 &&
-	    substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
+	if (q6apm_is_zhiyu_headphone_dai(dai) ||
+	    (capture_be_graph_id >= 0 &&
+	     substream->stream == SNDRV_PCM_STREAM_CAPTURE)) {
+		gid = q6apm_lpass_dai_graph_id_stream(dai, substream->stream);
 		if (!dai_data->graph[dai->id]) {
 			graph = q6apm_graph_open(dai->dev, NULL, dai->dev,
-						 capture_be_graph_id,
-						 substream->stream);
+						 gid, substream->stream);
 			if (IS_ERR(graph)) {
 				dev_err(dai->dev, "Failed to open graph (%d)\n",
-					capture_be_graph_id);
+					gid);
 				return PTR_ERR(graph);
 			}
 			dai_data->graph[dai->id] = graph;
@@ -560,8 +577,8 @@ static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct s
 			dai_data->graph[dai->id] = NULL;
 			return rc;
 		}
-		dev_dbg(dai->dev, "port %d: single-graph capture via graph %d\n",
-			dai->id, capture_be_graph_id);
+		dev_dbg(dai->dev, "port %d: shared codec-DMA graph %d\n",
+			dai->id, gid);
 		return 0;
 	}
 

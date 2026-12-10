@@ -103,6 +103,104 @@ SND_SOC_DAILINK_DEFS(wcd_capture,
 					COMP_CODEC("6ae0000.codec", "tx_macro_tx1")),
 		     DAILINK_COMP_ARRAY(COMP_PLATFORM("q6apm-lpass-dais")));
 
+SND_SOC_DAILINK_DEFS(wcd_playback,
+		     DAILINK_COMP_ARRAY(COMP_CPU("RX_CODEC_DMA_RX_0")),
+		     DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "wcd939x-sdw-rx"),
+					COMP_CODEC(NULL, "SDW Pin0"),
+					COMP_CODEC(NULL, "rx_macro_rx1")),
+		     DAILINK_COMP_ARRAY(COMP_PLATFORM(NULL)));
+
+struct sm8750_headphone {
+	struct snd_soc_jack jack;
+	struct notifier_block notifier;
+	struct work_struct recover_work;
+	struct snd_soc_pcm_runtime *rtd;
+	atomic_t needs_reprepare;
+	bool plugged;
+};
+
+static void sm8750_headphone_recover(struct work_struct *work)
+{
+	struct sm8750_headphone *headphone =
+		container_of(work, struct sm8750_headphone, recover_work);
+	struct snd_soc_pcm_runtime *be = headphone->rtd;
+	struct snd_soc_dpcm *dpcm;
+
+	/* The jack notifier runs before the analog DAPM path has been synced. */
+	mutex_lock(&headphone->jack.mutex);
+	mutex_unlock(&headphone->jack.mutex);
+
+	snd_soc_dpcm_mutex_lock(be);
+	if (!READ_ONCE(headphone->plugged) ||
+	    !atomic_read(&headphone->needs_reprepare))
+		goto out_unlock;
+
+	for_each_dpcm_fe(be, SNDRV_PCM_STREAM_PLAYBACK, dpcm) {
+		struct snd_pcm_substream *substream;
+
+		substream = snd_soc_dpcm_get_substream(dpcm->fe, SNDRV_PCM_STREAM_PLAYBACK);
+		if (substream)
+			snd_pcm_stop_xrun(substream);
+	}
+
+out_unlock:
+	snd_soc_dpcm_mutex_unlock(be);
+}
+
+static int sm8750_headphone_jack_event(struct notifier_block *notifier,
+				      unsigned long status, void *unused)
+{
+	struct sm8750_headphone *headphone =
+		container_of(notifier, struct sm8750_headphone, notifier);
+	bool plugged = status & SND_JACK_HEADPHONE;
+
+	if (headphone->plugged && !plugged) {
+		atomic_set(&headphone->needs_reprepare, 1);
+	} else if (!headphone->plugged && plugged) {
+		atomic_set(&headphone->needs_reprepare, 1);
+		schedule_work(&headphone->recover_work);
+	}
+	WRITE_ONCE(headphone->plugged, plugged);
+
+	return NOTIFY_OK;
+}
+
+static int sm8750_headphone_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct sm8750_headphone *headphone;
+	bool jack_setup = false;
+	int ret;
+
+	headphone = devm_kzalloc(rtd->card->dev, sizeof(*headphone), GFP_KERNEL);
+	if (!headphone)
+		return -ENOMEM;
+
+	ret = qcom_snd_headset_jack_setup(rtd, &headphone->jack, &jack_setup);
+	if (ret)
+		return ret;
+
+	headphone->rtd = rtd;
+	headphone->notifier.notifier_call = sm8750_headphone_jack_event;
+	INIT_WORK(&headphone->recover_work, sm8750_headphone_recover);
+	snd_soc_card_set_drvdata(rtd->card, headphone);
+
+	mutex_lock(&headphone->jack.mutex);
+	headphone->plugged = headphone->jack.status & SND_JACK_HEADPHONE;
+	snd_soc_jack_notifier_register(&headphone->jack, &headphone->notifier);
+	mutex_unlock(&headphone->jack.mutex);
+
+	return 0;
+}
+
+static void sm8750_headphone_exit(struct snd_soc_pcm_runtime *rtd)
+{
+	struct sm8750_headphone *headphone = snd_soc_card_get_drvdata(rtd->card);
+
+	snd_soc_jack_notifier_unregister(&headphone->jack, &headphone->notifier);
+	cancel_work_sync(&headphone->recover_work);
+	qcom_snd_headset_jack_cleanup(rtd);
+}
+
 SND_SOC_DAILINK_DEFS(dp_playback,
 			     DAILINK_COMP_ARRAY(COMP_CPU("DISPLAY_PORT_RX_0")),
 			     DAILINK_COMP_ARRAY(COMP_CODEC(NULL, "i2s-hifi")),
@@ -273,11 +371,38 @@ static int sm8750_snd_prepare(struct snd_pcm_substream *substream)
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	int ret;
 
-	dev_dbg(rtd->dev, "capture prepare cpu dai %s id %d\n",
+	if (cpu_dai->id == RX_CODEC_DMA_RX_0) {
+		struct sm8750_headphone *headphone = snd_soc_card_get_drvdata(rtd->card);
+		struct snd_soc_dapm_context *dapm = snd_soc_card_to_dapm(rtd->card);
+
+		if (READ_ONCE(headphone->plugged) &&
+		    atomic_xchg(&headphone->needs_reprepare, 0) &&
+		    sm8750_stream_prepared[cpu_dai->id]) {
+			snd_soc_dapm_disable_pin(dapm, "Headphone Jack");
+			snd_soc_dapm_sync(dapm);
+
+			qcom_snd_sdw_hw_free(substream,
+					     &sm8750_stream_prepared[cpu_dai->id]);
+			ret = qcom_snd_sdw_prepare(substream,
+						   &sm8750_stream_prepared[cpu_dai->id]);
+
+			mutex_lock(&headphone->jack.mutex);
+			if (headphone->plugged)
+				snd_soc_dapm_enable_pin(dapm, "Headphone Jack");
+			mutex_unlock(&headphone->jack.mutex);
+			snd_soc_dapm_sync(dapm);
+
+			dev_dbg(rtd->dev, "SoundWire re-prepare -> %d (prepared %d)\n",
+				ret, sm8750_stream_prepared[cpu_dai->id]);
+			return ret;
+		}
+	}
+
+	dev_dbg(rtd->dev, "SoundWire prepare cpu dai %s id %d\n",
 		cpu_dai->name, cpu_dai->id);
 	ret = qcom_snd_sdw_prepare(substream,
 				   &sm8750_stream_prepared[cpu_dai->id]);
-	dev_dbg(rtd->dev, "capture prepare -> %d (prepared %d)\n", ret,
+	dev_dbg(rtd->dev, "SoundWire prepare -> %d (prepared %d)\n", ret,
 		sm8750_stream_prepared[cpu_dai->id]);
 	return ret;
 }
@@ -308,7 +433,7 @@ module_param(codec_dma_clk_hz, uint, 0644);
 MODULE_PARM_DESC(codec_dma_clk_hz,
 		 "codec-DMA interface clock in Hz (0 = rate * channels * 16)");
 
-static int sm8750_capture_hw_params(struct snd_pcm_substream *substream,
+static int sm8750_codec_dma_hw_params(struct snd_pcm_substream *substream,
 				    struct snd_pcm_hw_params *params)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
@@ -331,13 +456,11 @@ static int sm8750_capture_hw_params(struct snd_pcm_substream *substream,
 }
 
 /*
- * Pin the capture backend's wire format instead of letting DPCM hand the
- * frontend's parameters down: the codec-DMA module takes its channel count
- * and sample width from the backend, and the reference port does the same
- * (mainline's sm8450 machine driver forces 48000 / S16_LE / 2 channels on
- * every codec-DMA capture backend).
+ * Pin the codec-DMA backend's wire format instead of letting DPCM hand the
+ * frontend's rate and format down. The capture topology also specifies the
+ * number of active microphone channels, which must reach the codec DMA.
  */
-static int sm8750_capture_be_fixup(struct snd_soc_pcm_runtime *rtd,
+static int sm8750_codec_dma_be_fixup(struct snd_soc_pcm_runtime *rtd,
 				   struct snd_pcm_hw_params *params)
 {
 	struct snd_interval *rate = hw_param_interval(params,
@@ -347,17 +470,18 @@ static int sm8750_capture_be_fixup(struct snd_soc_pcm_runtime *rtd,
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 
 	rate->min = rate->max = 48000;
-	channels->min = channels->max = 2;
+	if (snd_soc_rtd_to_cpu(rtd, 0)->id == RX_CODEC_DMA_RX_0)
+		channels->min = channels->max = 2;
 	snd_mask_none(fmt);
 	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 
 	return 0;
 }
 
-static const struct snd_soc_ops sm8750_capture_ops = {
+static const struct snd_soc_ops sm8750_codec_dma_ops = {
 	.startup = qcom_snd_sdw_startup,
 	.shutdown = qcom_snd_sdw_shutdown,
-	.hw_params = sm8750_capture_hw_params,
+	.hw_params = sm8750_codec_dma_hw_params,
 	.prepare = sm8750_snd_prepare,
 	.hw_free = sm8750_snd_hw_free,
 };
@@ -398,9 +522,19 @@ static struct snd_soc_dai_link sm8750_dai_links[] = {
 		.stream_name = "TX_CODEC_DMA_TX_3 Capture",
 		/* pure DPCM backend: the topology's capture PCM drives it */
 		.no_pcm = 1,
-		.be_hw_params_fixup = sm8750_capture_be_fixup,
-		.ops = &sm8750_capture_ops,
+		.be_hw_params_fixup = sm8750_codec_dma_be_fixup,
+		.ops = &sm8750_codec_dma_ops,
 		SND_SOC_DAILINK_REG(wcd_capture),
+	},
+	{
+		.name = "WCD Playback",
+		.stream_name = "RX_CODEC_DMA_RX_0 Playback",
+		.no_pcm = 1,
+		.init = sm8750_headphone_init,
+		.exit = sm8750_headphone_exit,
+		.be_hw_params_fixup = sm8750_codec_dma_be_fixup,
+		.ops = &sm8750_codec_dma_ops,
+		SND_SOC_DAILINK_REG(wcd_playback),
 	},
 	{
 		.name = "DisplayPort",
@@ -647,10 +781,22 @@ static int sm8750_late_probe(struct snd_soc_card *card)
  * SoundWire inputs four per data port starting at the second port, so ADC1
  * (channel 1) is SWR_MIC4 and ADC3 (channel 3) is SWR_MIC6.
  */
+static const struct snd_soc_dapm_widget sm8750_widgets[] = {
+	SND_SOC_DAPM_HP("Headphone Jack", NULL),
+	SND_SOC_DAPM_MIC("Mic Jack", NULL),
+};
+
 static const struct snd_soc_dapm_route sm8750_audio_routes[] = {
+	{ "Headphone Jack", NULL, "HPHL" },
+	{ "Headphone Jack", NULL, "HPHR" },
+	{ "IN1_HPHL", NULL, "HPHL_OUT" },
+	{ "IN2_HPHR", NULL, "HPHR_OUT" },
 	{ "AMIC1", NULL, "MIC BIAS1" },
+	{ "AMIC2", NULL, "MIC BIAS2" },
+	{ "AMIC2", NULL, "Mic Jack" },
 	{ "AMIC4", NULL, "MIC BIAS4" },
 	{ "TX SWR_INPUT4", NULL, "ADC1_OUTPUT" },
+	{ "TX SWR_INPUT5", NULL, "ADC2_OUTPUT" },
 	{ "TX SWR_INPUT6", NULL, "ADC3_OUTPUT" },
 };
 
@@ -662,6 +808,8 @@ static struct snd_soc_card sm8750_card = {
 	.aux_dev = sm8750_aux_devs,
 	.num_aux_devs = ARRAY_SIZE(sm8750_aux_devs),
 	.late_probe = sm8750_late_probe,
+	.dapm_widgets = sm8750_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(sm8750_widgets),
 	.dapm_routes = sm8750_audio_routes,
 	.num_dapm_routes = ARRAY_SIZE(sm8750_audio_routes),
 };
@@ -797,6 +945,12 @@ static int sm8750_platform_probe(struct platform_device *pdev)
 			}
 		}
 	}
+
+	/* The headphone backend uses the RX SoundWire master and RX macro. */
+	wcd_playback_platforms[0].of_node = sm8750_dai_links[1].platforms[0].of_node;
+	wcd_playback_codecs[0].of_node = wcd_capture_codecs[0].of_node;
+	wcd_playback_codecs[1].of_node = of_find_node_by_path("/soc@0/soundwire@6ad0000");
+	wcd_playback_codecs[2].of_node = of_find_node_by_path("/soc@0/codec@6ac0000");
 
 	/* The DRM bridge's codec is matched against its DP controller node. */
 	dp_playback_codecs[0].of_node = of_find_node_by_path(
