@@ -21,6 +21,24 @@
 #include "msm_kms.h"
 #include "msm_mmu.h"
 
+static void msm_kms_set_event_sched(struct task_struct *task)
+{
+	/*
+	 * Frame completion needs prompt dispatch, but waking the worker for
+	 * each flip should not force the whole cpufreq policy to maximum.
+	 * Keep FIFO priority and let schedutil account for the actual load.
+	 */
+	struct sched_attr attr = {
+		.sched_policy = SCHED_FIFO,
+		.sched_priority = MAX_RT_PRIO / 2,
+		.sched_flags = SCHED_FLAG_UTIL_CLAMP_MIN,
+		.sched_util_min = 0,
+	};
+
+	if (!IS_ENABLED(CONFIG_UCLAMP_TASK) || sched_setattr_nocheck(task, &attr))
+		sched_set_fifo(task);
+}
+
 static const struct drm_mode_config_funcs mode_config_funcs = {
 	.fb_create = msm_framebuffer_create,
 	.atomic_check = msm_atomic_check,
@@ -314,7 +332,7 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 			goto err_msm_uninit;
 		}
 
-		sched_set_fifo(ev_thread->worker->task);
+		msm_kms_set_event_sched(ev_thread->worker->task);
 	}
 
 	ret = drm_vblank_init(ddev, ddev->mode_config.num_crtc);
