@@ -297,62 +297,86 @@ static int video_pipeline_entities(struct camss_video *video,
 }
 
 /*
- * The write master of the video front end translates the stream it receives
- * into writes at stride * line intervals, without any bounds check and
- * without an IOMMU in between: if the geometry it is programmed with differs
- * from what the sensor and the CSI receiver actually deliver, the video
- * front end writes past the end of the buffer into whatever physical memory
- * happens to follow it.  Nothing in the V4L2 API prevents an application from
- * setting a format on the video node alone, so check the whole chain - sensor
- * included - before letting a stream start.
+ * Validate the active pads before powering the device. The video format is
+ * checked against the VFE's source pad by video_check_format(). A PIX line
+ * can convert the media-bus code and change the dimensions inside the VFE.
+ * The upstream links still have to agree on the input delivered to the VFE.
  */
 static int video_check_pipeline_format(struct camss_video *video)
 {
-	struct v4l2_pix_format_mplane *pix = &video->active_fmt.fmt.pix_mp;
-	struct v4l2_subdev *subdevs[CAMSS_VIDEO_MAX_ENTITIES];
-	unsigned int nsubdevs, i;
-	int ret;
+	const struct v4l2_pix_format_mplane *pix = &video->active_fmt.fmt.pix_mp;
+	struct v4l2_subdev_format source_fmt = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+	};
+	struct v4l2_subdev_format sink_fmt = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
+	};
+	struct media_pad *sink = &video->pad;
+	unsigned int hop;
 
-	nsubdevs = video_pipeline_entities(video, subdevs, ARRAY_SIZE(subdevs));
+	for (hop = 0; hop < CAMSS_VIDEO_MAX_ENTITIES; hop++) {
+		struct media_pad *source = media_pad_remote_pad_unique(sink);
+		struct v4l2_subdev *subdev;
+		int ret;
 
-	/*
-	 * Starting the front end without a sensor at the other end of the
-	 * pipeline powers up a video front end nobody feeds; refuse instead.
-	 */
-	if (nsubdevs == 0 ||
-	    subdevs[nsubdevs - 1]->entity.function != MEDIA_ENT_F_CAM_SENSOR) {
-		dev_err(video->camss->dev,
-			"%s: pipeline does not lead to a camera sensor\n",
-			video->vdev.name);
-		return -EPIPE;
-	}
+		if (IS_ERR(source) || !(source->flags & MEDIA_PAD_FL_SOURCE) ||
+		    !is_media_entity_v4l2_subdev(source->entity))
+			break;
 
-	for (i = 0; i < nsubdevs; i++) {
-		struct v4l2_subdev_format fmt = {
-			.which = V4L2_SUBDEV_FORMAT_ACTIVE,
-			.pad = 0,
-		};
-
-		ret = v4l2_subdev_call(subdevs[i], pad, get_fmt, NULL, &fmt);
+		subdev = media_entity_to_v4l2_subdev(source->entity);
+		source_fmt.pad = source->index;
+		ret = v4l2_subdev_call(subdev, pad, get_fmt, NULL, &source_fmt);
 		if (ret)
 			return ret;
 
-		/* The video node format must be representable as this mbus code. */
-		ret = camss_format_find_format(fmt.format.code, pix->pixelformat,
-					       video->formats, video->nformats);
-		if (ret < 0 || fmt.format.width != pix->width ||
-		    fmt.format.height != pix->height) {
-			dev_err(video->camss->dev,
-				"%s: %s runs %ux%u code %#x, video node %ux%u %p4cc\n",
-				video->vdev.name, subdevs[i]->name,
-				fmt.format.width, fmt.format.height,
-				fmt.format.code, pix->width, pix->height,
-				&pix->pixelformat);
-			return -EPIPE;
+		if (hop) {
+			struct media_link *link = media_entity_find_link(source, sink);
+
+			if (!link)
+				return -EPIPE;
+			ret = v4l2_subdev_link_validate_default(
+				media_entity_to_v4l2_subdev(sink->entity), link,
+				&source_fmt, &sink_fmt);
+			if (ret)
+				return ret;
 		}
+
+		/*
+		 * RDI programs its write master from the video format. Keep
+		 * that geometry and format valid for the whole RAW path.
+		 */
+		if (!video->line_based &&
+		    (source_fmt.format.width != pix->width ||
+		     source_fmt.format.height != pix->height ||
+		     camss_format_find_format(source_fmt.format.code,
+					      pix->pixelformat, video->formats,
+					      video->nformats) < 0))
+			return -EPIPE;
+
+		if (source->entity->function == MEDIA_ENT_F_CAM_SENSOR)
+			return 0;
+
+		/* The CAMSS blocks in this path have their only sink at pad 0. */
+		sink = &source->entity->pads[0];
+		if (!(sink->flags & MEDIA_PAD_FL_SINK))
+			break;
+
+		sink_fmt.pad = sink->index;
+		ret = v4l2_subdev_call(subdev, pad, get_fmt, NULL, &sink_fmt);
+		if (ret)
+			return ret;
+
+		if (!video->line_based &&
+		    (sink_fmt.format.width != pix->width ||
+		     sink_fmt.format.height != pix->height ||
+		     camss_format_find_format(sink_fmt.format.code, pix->pixelformat,
+					      video->formats, video->nformats) < 0))
+			return -EPIPE;
 	}
 
-	return 0;
+	dev_err(video->camss->dev, "%s: pipeline does not lead to a camera sensor\n",
+		video->vdev.name);
+	return -EPIPE;
 }
 
 static int video_start_streaming(struct vb2_queue *q, unsigned int count)
