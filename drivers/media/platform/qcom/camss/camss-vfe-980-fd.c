@@ -139,7 +139,8 @@ void vfe980_fd_iq_init(struct vfe_device *vfe)
 	struct vfe980_fd_iq *iq = &vfe->fd_iq;
 	unsigned int ch;
 
-	iq->pending = false;
+	spin_lock_init(&iq->lock);
+	iq->dirty = 0;
 	iq->glut_enable = true;
 	iq->glut_bank = 0;
 	memcpy(iq->cc131, vfe980_fd_default_cc131, sizeof(iq->cc131));
@@ -148,37 +149,53 @@ void vfe980_fd_iq_init(struct vfe_device *vfe)
 	memcpy(iq->cst120, vfe980_fd_default_cst120, sizeof(iq->cst120));
 }
 
-static void vfe980_fd_write_iq_locked(struct vfe_device *vfe, bool ping_pong)
+static void vfe980_fd_write_iq_locked(struct vfe_device *vfe, u32 dirty,
+				      bool ping_pong)
 {
 	struct vfe980_fd_iq *iq = &vfe->fd_iq;
-	u8 bank = ping_pong ? (iq->glut_bank ^ 1) : 0;
 	unsigned int i, ch;
 
-	/* CC131 (3x3 CCM + linear-RGB WB). */
-	writel(0x400, vfe->base + VFE980_CC131_CTX_CFG);
-	writel(1, vfe->base + VFE980_CC131_MODULE_CFG);
-	for (i = 0; i < VFE980_FD_CC131_WORDS; i++)
-		writel(iq->cc131[i], vfe->base + VFE980_CC131_COEFF_BASE + i * 4);
-
-	/* GLUT160 (64-entry x 3 channels [G, B, R] via MMIO DMI). */
-	writel(0x400, vfe->base + VFE980_GLUT_CTX_CFG);
-	writel(bank, vfe->base + VFE980_GLUT_DMI_BANK_CFG);
-	for (ch = 0; ch < 3; ch++) {
-		writel(ch + 1, vfe->base + VFE980_GLUT_DMI_LUT_CFG);
-		writel(0, vfe->base + VFE980_GLUT_DMI_CFG);
-		for (i = 0; i < VFE980_FD_GLUT_ENTRIES; i++)
-			writel(iq->glut[ch][i], vfe->base + VFE980_GLUT_DMI_DATA);
+	if (dirty & VFE980_FD_DIRTY_CC131) {
+		if (!ping_pong) {
+			writel(0x400, vfe->base + VFE980_CC131_CTX_CFG);
+			writel(1, vfe->base + VFE980_CC131_MODULE_CFG);
+		}
+		for (i = 0; i < VFE980_FD_CC131_WORDS; i++)
+			writel(iq->cc131[i],
+			       vfe->base + VFE980_CC131_COEFF_BASE + i * 4);
 	}
-	writel(0, vfe->base + VFE980_GLUT_DMI_LUT_CFG);
-	writel(bank, vfe->base + VFE980_GLUT_MOD_BANK_CFG);
-	writel(iq->glut_enable ? 1 : 0, vfe->base + VFE980_GLUT_MODULE_CFG);
-	iq->glut_bank = bank;
 
-	/* CST120 (RGB -> YUV). */
-	writel(0x400, vfe->base + VFE980_CST120_CTX_CFG);
-	writel(1, vfe->base + VFE980_CST120_MODULE_CFG);
-	for (i = 0; i < VFE980_FD_CST120_WORDS; i++)
-		writel(iq->cst120[i], vfe->base + VFE980_CST120_COEFF_BASE + i * 4);
+	if (dirty & VFE980_FD_DIRTY_GLUT_LUT) {
+		u8 bank = ping_pong ? (iq->glut_bank ^ 1) : 0;
+
+		if (!ping_pong)
+			writel(0x400, vfe->base + VFE980_GLUT_CTX_CFG);
+		writel(bank, vfe->base + VFE980_GLUT_DMI_BANK_CFG);
+		for (ch = 0; ch < 3; ch++) {
+			writel(ch + 1, vfe->base + VFE980_GLUT_DMI_LUT_CFG);
+			writel(0, vfe->base + VFE980_GLUT_DMI_CFG);
+			for (i = 0; i < VFE980_FD_GLUT_ENTRIES; i++)
+				writel(iq->glut[ch][i],
+				       vfe->base + VFE980_GLUT_DMI_DATA);
+		}
+		writel(0, vfe->base + VFE980_GLUT_DMI_LUT_CFG);
+		writel(bank, vfe->base + VFE980_GLUT_MOD_BANK_CFG);
+		iq->glut_bank = bank;
+	}
+
+	if (dirty & VFE980_FD_DIRTY_GLUT_EN)
+		writel(iq->glut_enable ? 1 : 0,
+		       vfe->base + VFE980_GLUT_MODULE_CFG);
+
+	if (dirty & VFE980_FD_DIRTY_CST120) {
+		if (!ping_pong) {
+			writel(0x400, vfe->base + VFE980_CST120_CTX_CFG);
+			writel(1, vfe->base + VFE980_CST120_MODULE_CFG);
+		}
+		for (i = 0; i < VFE980_FD_CST120_WORDS; i++)
+			writel(iq->cst120[i],
+			       vfe->base + VFE980_CST120_COEFF_BASE + i * 4);
+	}
 }
 
 static u32 vfe980_fd_phase(unsigned int input, unsigned int output)
@@ -232,24 +249,149 @@ void vfe980_program_fd(struct vfe_device *vfe, unsigned int in_width,
 
 	vfe980_fd_geometry(vfe, in_width, in_height, out_width, out_height);
 
-	spin_lock_irqsave(&vfe->output_lock, flags);
-	vfe->fd_iq.pending = false;
-	vfe980_fd_write_iq_locked(vfe, false);
-	spin_unlock_irqrestore(&vfe->output_lock, flags);
+	spin_lock_irqsave(&vfe->fd_iq.lock, flags);
+	vfe->fd_iq.dirty = 0;
+	vfe980_fd_write_iq_locked(vfe, VFE980_FD_DIRTY_ALL, false);
+	spin_unlock_irqrestore(&vfe->fd_iq.lock, flags);
 }
 
 bool vfe980_fd_apply_pending_iq(struct vfe_device *vfe)
 {
 	unsigned long flags;
-	bool applied = false;
+	u32 dirty;
 
-	spin_lock_irqsave(&vfe->output_lock, flags);
-	if (vfe->fd_iq.pending) {
-		vfe980_fd_write_iq_locked(vfe, true);
-		vfe->fd_iq.pending = false;
-		applied = true;
+	spin_lock_irqsave(&vfe->fd_iq.lock, flags);
+	dirty = vfe->fd_iq.dirty;
+	if (dirty) {
+		vfe980_fd_write_iq_locked(vfe, dirty, true);
+		vfe->fd_iq.dirty = 0;
 	}
-	spin_unlock_irqrestore(&vfe->output_lock, flags);
+	spin_unlock_irqrestore(&vfe->fd_iq.lock, flags);
 
-	return applied;
+	return dirty != 0;
+}
+
+#define V4L2_CID_QCOM_IFE980_CC131		(V4L2_CID_USER_BASE + 0x1000)
+#define V4L2_CID_QCOM_IFE980_GLUT160		(V4L2_CID_USER_BASE + 0x1001)
+#define V4L2_CID_QCOM_IFE980_GLUT160_ENABLE	(V4L2_CID_USER_BASE + 0x1002)
+
+static int vfe980_fd_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct vfe_line *line = container_of(ctrl->handler, struct vfe_line, ctrls);
+	struct vfe_device *vfe = to_vfe(line);
+	struct vfe980_fd_iq *iq = &vfe->fd_iq;
+	unsigned long flags;
+	u32 gain_q8;
+
+	spin_lock_irqsave(&iq->lock, flags);
+	switch (ctrl->id) {
+	case V4L2_CID_RED_BALANCE:
+		gain_q8 = clamp_t(u32, (ctrl->val + 2) >> 2, 0, 2047);
+		iq->cc131[5] = gain_q8;
+		iq->cc131[9] = 1;
+		iq->dirty |= VFE980_FD_DIRTY_CC131;
+		break;
+	case V4L2_CID_BLUE_BALANCE:
+		gain_q8 = clamp_t(u32, (ctrl->val + 2) >> 2, 0, 2047);
+		iq->cc131[2] = (iq->cc131[2] & 0x0000ffff) | (gain_q8 << 16);
+		iq->cc131[9] = 1;
+		iq->dirty |= VFE980_FD_DIRTY_CC131;
+		break;
+	case V4L2_CID_QCOM_IFE980_CC131:
+		memcpy(iq->cc131, ctrl->p_new.p_u32, sizeof(iq->cc131));
+		iq->dirty |= VFE980_FD_DIRTY_CC131;
+		break;
+	case V4L2_CID_QCOM_IFE980_GLUT160:
+		memcpy(iq->glut, ctrl->p_new.p_u32, sizeof(iq->glut));
+		iq->dirty |= VFE980_FD_DIRTY_GLUT_LUT;
+		break;
+	case V4L2_CID_QCOM_IFE980_GLUT160_ENABLE:
+		iq->glut_enable = !!ctrl->val;
+		iq->dirty |= VFE980_FD_DIRTY_GLUT_EN;
+		break;
+	default:
+		spin_unlock_irqrestore(&iq->lock, flags);
+		return -EINVAL;
+	}
+	spin_unlock_irqrestore(&iq->lock, flags);
+
+	return 0;
+}
+
+static const struct v4l2_ctrl_ops vfe980_fd_ctrl_ops = {
+	.s_ctrl = vfe980_fd_s_ctrl,
+};
+
+static const struct v4l2_ctrl_config vfe980_fd_cc131_ctrl = {
+	.ops = &vfe980_fd_ctrl_ops,
+	.id = V4L2_CID_QCOM_IFE980_CC131,
+	.name = "IFE980 CC131 Matrix",
+	.type = V4L2_CTRL_TYPE_U32,
+	.min = 0,
+	.max = U32_MAX,
+	.step = 1,
+	.dims = { VFE980_FD_CC131_WORDS },
+};
+
+static const struct v4l2_ctrl_config vfe980_fd_glut160_ctrl = {
+	.ops = &vfe980_fd_ctrl_ops,
+	.id = V4L2_CID_QCOM_IFE980_GLUT160,
+	.name = "IFE980 GLUT160 LUT",
+	.type = V4L2_CTRL_TYPE_U32,
+	.min = 0,
+	.max = 0x000fffff,
+	.step = 1,
+	.dims = { 3, VFE980_FD_GLUT_ENTRIES },
+};
+
+static const struct v4l2_ctrl_config vfe980_fd_glut160_enable_ctrl = {
+	.ops = &vfe980_fd_ctrl_ops,
+	.id = V4L2_CID_QCOM_IFE980_GLUT160_ENABLE,
+	.name = "IFE980 GLUT160 Enable",
+	.type = V4L2_CTRL_TYPE_BOOLEAN,
+	.min = 0,
+	.max = 1,
+	.step = 1,
+	.def = 1,
+};
+
+int vfe980_fd_init_ctrls(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	struct v4l2_ctrl *cc131_ctrl, *glut_ctrl;
+	int ret;
+
+	ret = v4l2_ctrl_handler_init(&line->ctrls, 5);
+	if (ret)
+		return ret;
+
+	v4l2_ctrl_new_std(&line->ctrls, &vfe980_fd_ctrl_ops,
+			  V4L2_CID_RED_BALANCE, 0, 8191, 1, 1024);
+	v4l2_ctrl_new_std(&line->ctrls, &vfe980_fd_ctrl_ops,
+			  V4L2_CID_BLUE_BALANCE, 0, 8191, 1, 1024);
+	cc131_ctrl = v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_cc131_ctrl, NULL);
+	glut_ctrl = v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_glut160_ctrl, NULL);
+	v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_glut160_enable_ctrl, NULL);
+
+	if (line->ctrls.error) {
+		ret = line->ctrls.error;
+		v4l2_ctrl_handler_free(&line->ctrls);
+		return ret;
+	}
+
+	if (cc131_ctrl)
+		memcpy(cc131_ctrl->p_cur.p_u32, vfe->fd_iq.cc131,
+		       sizeof(vfe->fd_iq.cc131));
+	if (glut_ctrl)
+		memcpy(glut_ctrl->p_cur.p_u32, vfe->fd_iq.glut,
+		       sizeof(vfe->fd_iq.glut));
+
+	line->subdev.ctrl_handler = &line->ctrls;
+	return 0;
+}
+
+void vfe980_fd_free_ctrls(struct vfe_line *line)
+{
+	v4l2_ctrl_handler_free(&line->ctrls);
+	line->subdev.ctrl_handler = NULL;
 }
