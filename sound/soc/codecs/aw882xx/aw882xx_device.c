@@ -1591,35 +1591,6 @@ static int aw_dev_parse_dt(struct aw_device *aw_dev)
 	return ret;
 }
 
-static int aw_reset_gpio_list_update_profile(struct aw_device *aw_dev)
-{
-	struct list_head *pos = NULL;
-	struct aw_device *aw_pa = NULL;
-	int ret = -1;
-
-	aw_dev_dbg(aw_dev->dev, "enter");
-	list_for_each(pos, &g_dev_list) {
-		aw_pa = list_entry(pos, struct aw_device, list_node);
-		if (aw_pa->rst_list_flag == aw_dev->rst_list_flag) {
-			aw_dev_dbg(aw_dev->dev, "rst_list_flag:%d update profile", aw_dev->rst_list_flag);
-			ret = aw_dev_reg_fw_update(aw_pa);
-			if (ret < 0) {
-				aw_dev_err(aw_dev->dev, "fw update failed");
-				return ret;
-			}
-			if (aw_pa->status == AW_DEV_PW_ON) {
-				aw_pa->status = AW_DEV_PW_OFF;
-				ret = aw882xx_device_start(aw_pa, false);
-				if (ret) {
-					aw_dev_err(aw_dev->dev, "start failed");
-					return ret;
-				}
-			}
-		}
-	}
-	return 0;
-}
-
 int aw882xx_dev_probe(struct aw_device *aw_dev)
 {
 	int ret = 0;
