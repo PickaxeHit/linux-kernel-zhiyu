@@ -1350,8 +1350,8 @@ static void vfe_try_format(struct vfe_line *line,
 			fmt->height = VFE980_FD_INPUT_HEIGHT;
 		} else {
 			fmt->code = MEDIA_BUS_FMT_YUYV8_1_5X8;
-			fmt->width = VFE980_FD_WIDTH;
-			fmt->height = VFE980_FD_HEIGHT;
+			fmt->width = line->video_out.fixed_width;
+			fmt->height = line->video_out.fixed_height;
 		}
 		fmt->field = V4L2_FIELD_NONE;
 		fmt->colorspace = V4L2_COLORSPACE_SRGB;
@@ -1950,8 +1950,8 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 			/* Reuse the first format entry: one contiguous NV12 buffer. */
 			l->nformats = 1;
 			l->formats = formats_pix_8x16;
-			l->video_out.fixed_width = VFE980_FD_WIDTH;
-			l->video_out.fixed_height = VFE980_FD_HEIGHT;
+			l->video_out.fixed_width = camss_ife980_fd_wide ? 1280 : 640;
+			l->video_out.fixed_height = camss_ife980_fd_wide ? 960 : 480;
 		} else if (i == VFE_LINE_PIX) {
 			l->nformats = res->vfe.formats_pix->nformats;
 			l->formats = res->vfe.formats_pix->formats;

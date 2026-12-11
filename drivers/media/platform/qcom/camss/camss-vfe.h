@@ -98,8 +98,6 @@ struct vfe_line {
 
 struct vfe_device;
 
-#define VFE980_FD_WIDTH 640
-#define VFE980_FD_HEIGHT 480
 #define VFE980_FD_INPUT_WIDTH 4208
 #define VFE980_FD_INPUT_HEIGHT 3120
 
@@ -258,7 +256,7 @@ extern const struct vfe_hw_ops vfe_ops_480;
 extern const struct vfe_hw_ops vfe_ops_680;
 extern const struct vfe_hw_ops vfe_ops_gen3;
 extern const struct vfe_hw_ops vfe_ops_gen4;
-void vfe980_program_fd(struct vfe_device *vfe);
+void vfe980_program_fd(struct vfe_device *vfe, unsigned int width, unsigned int height);
 
 int vfe_get(struct vfe_device *vfe);
 void vfe_put(struct vfe_device *vfe);

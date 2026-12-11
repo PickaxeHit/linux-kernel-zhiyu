@@ -124,6 +124,7 @@ struct camss_resources {
 };
 
 extern bool camss_ife980_fd;
+extern bool camss_ife980_fd_wide;
 
 struct camss {
 	struct v4l2_device v4l2_dev;

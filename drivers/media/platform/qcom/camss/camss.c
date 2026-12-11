@@ -36,6 +36,11 @@ bool camss_ife980_fd;
 module_param_named(ife980_fd, camss_ife980_fd, bool, 0444);
 MODULE_PARM_DESC(ife980_fd, "Expose the experimental SM8750 IFE2 FD capture path");
 
+bool camss_ife980_fd_wide;
+module_param_named(ife980_fd_wide, camss_ife980_fd_wide, bool, 0444);
+MODULE_PARM_DESC(ife980_fd_wide, "Use 1280x960 for the experimental IFE2 FD path");
+
+
 static const struct parent_dev_ops vfe_parent_dev_ops;
 
 static const struct camss_subdev_resources csiphy_res_kaanapali[] = {
