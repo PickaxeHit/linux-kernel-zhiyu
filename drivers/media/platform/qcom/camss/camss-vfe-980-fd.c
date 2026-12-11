@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Fixed SM8750 IFE2 FD profile for the TB378FC OV13B10.
- * Input: 4208x3120 SGRBG10, VC0, one exposure in context 0.
+ * Input: 4208x3120 SBGGR10, VC0, one exposure in context 0.
  * Output: 640x480 or 1280x960 NV12. No sensor or per-frame statistics configuration.
  */
 #include <linux/io.h>
@@ -22,9 +22,9 @@ static const struct vfe980_register vfe980_fd_profile[] = {
 	/* Disable the separate comp/decomp bypass branch for FD-only capture. */
 	{ 0x8ef4, 0 }, { 0x8d60, 0 },
 
-	/* Match the sensor GRBG phase, with unity white balance. */
+	/* Fixed BGGR input phase, with unity white balance. */
 	{ 0xdbf4, 0 }, { 0xda60, 0x100001 },
-	{ 0xda68, 0x9c }, { 0xda6c, 0xca },
+	{ 0xda68, 0xca }, { 0xda6c, 0x9c },
 	{ 0xda70, 0x4620462 }, { 0xda74, 0x4620462 },
 	{ 0xda78, 0x402 }, { 0xda7c, 0x401 },
 	{ 0xda80, 0x401 }, { 0xda84, 0x401 },
