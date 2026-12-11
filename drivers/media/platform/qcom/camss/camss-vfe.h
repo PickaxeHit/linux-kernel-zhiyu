@@ -100,6 +100,18 @@ struct vfe_device;
 
 #define VFE980_FD_MIN_WIDTH 64
 #define VFE980_FD_MIN_HEIGHT 48
+#define VFE980_FD_CC131_WORDS 10
+#define VFE980_FD_GLUT_ENTRIES 64
+#define VFE980_FD_CST120_WORDS 18
+
+struct vfe980_fd_iq {
+	bool pending;
+	bool glut_enable;
+	u8 glut_bank;
+	u32 cc131[VFE980_FD_CC131_WORDS];
+	u32 glut[3][VFE980_FD_GLUT_ENTRIES];
+	u32 cst120[VFE980_FD_CST120_WORDS];
+};
 
 struct vfe_hw_ops {
 	void (*enable_irq)(struct vfe_device *vfe);
@@ -175,6 +187,7 @@ struct vfe_device {
 	struct camss_video_ops video_ops;
 	struct device *genpd;
 	struct device_link *genpd_link;
+	struct vfe980_fd_iq fd_iq;
 };
 
 struct camss_subdev_resources;
@@ -256,9 +269,11 @@ extern const struct vfe_hw_ops vfe_ops_480;
 extern const struct vfe_hw_ops vfe_ops_680;
 extern const struct vfe_hw_ops vfe_ops_gen3;
 extern const struct vfe_hw_ops vfe_ops_gen4;
+void vfe980_fd_iq_init(struct vfe_device *vfe);
 void vfe980_program_fd(struct vfe_device *vfe, unsigned int in_width,
 		       unsigned int in_height, unsigned int out_width,
 		       unsigned int out_height);
+bool vfe980_fd_apply_pending_iq(struct vfe_device *vfe);
 
 int vfe_get(struct vfe_device *vfe);
 void vfe_put(struct vfe_device *vfe);

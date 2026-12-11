@@ -5507,6 +5507,14 @@ void camss_buf_done(struct camss *camss, int hw_id, int port_id)
 	}
 }
 
+bool camss_vfe_fd_sof(struct camss *camss, int hw_id)
+{
+	if (hw_id < camss->res->vfe_num)
+		return vfe980_fd_apply_pending_iq(&camss->vfe[hw_id]);
+
+	return false;
+}
+
 /*
  * camss_register_entities - Register subdev nodes and create links
  * @camss: CAMSS device

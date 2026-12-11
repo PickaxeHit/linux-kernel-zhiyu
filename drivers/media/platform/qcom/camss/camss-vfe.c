@@ -1940,8 +1940,10 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 	vfe->camss = camss;
 	vfe->id = id;
 	vfe->line_num = vfe->res->line_num;
-	if (camss_ife980_fd && camss->res->version == CAMSS_8750 && id == 2)
+	if (camss_ife980_fd && camss->res->version == CAMSS_8750 && id == 2) {
 		vfe->line_num = VFE_LINE_PIX + 1;
+		vfe980_fd_iq_init(vfe);
+	}
 	vfe->reg_update = 0;
 
 	for (i = VFE_LINE_RDI0; i < vfe->line_num; i++) {
