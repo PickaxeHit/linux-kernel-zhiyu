@@ -11,6 +11,7 @@
 #include <linux/iopoll.h>
 #include <linux/iommu.h>
 #include <linux/of.h>
+#include <dt-bindings/clock/qcom,sm8750-camcc.h>
 
 #include "camss.h"
 #include "camss-vfe.h"
@@ -128,7 +129,9 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 		writel(WM_CGC_OVERRIDE_ALL, vfe->base + VFE_BUS_WM_CGC_OVERRIDE);
 		vfe_fd_wm_start(vfe, VFE980_FD_Y, VFE980_FD_HEIGHT);
 		vfe_fd_wm_start(vfe, VFE980_FD_C, VFE980_FD_HEIGHT / 2);
+		dev_info(vfe->camss->dev, "IFE980 FD configured write-master geometry\n");
 		vfe980_program_fd(vfe);
+		dev_info(vfe->camss->dev, "IFE980 FD configured fixed IQ\n");
 		return;
 	}
 
@@ -235,12 +238,71 @@ static int vfe_halt(struct vfe_device *vfe)
 	return 0;
 }
 
+static int vfe_fd_enable_clocks(struct vfe_device *vfe)
+{
+	static const unsigned int bayer_ids[] = {
+		CAM_CC_TFE_2_BAYER_FAST_AHB_CLK,
+		CAM_CC_TFE_2_BAYER_CLK,
+		CAM_CC_CAMNOC_RT_TFE_2_BAYER_CLK,
+	};
+	struct device_node *node = vfe->camss->dev->of_node;
+	struct of_phandle_args spec;
+	int index, ret;
+	unsigned int i;
+
+	/*
+	 * The 7.3.7 board DT lists only the main IFE clocks. Use its VFE2
+	 * main clock phandle to obtain the Bayer gates from the same CAMCC.
+	 */
+	index = of_property_match_string(node, "clock-names", "vfe2");
+	if (index < 0)
+		return index;
+	ret = of_parse_phandle_with_args(node, "clocks", "#clock-cells", index, &spec);
+	if (ret)
+		return ret;
+	if (spec.args_count != 1 || spec.args[0] != CAM_CC_TFE_2_MAIN_CLK) {
+		ret = -EINVAL;
+		goto put_node;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(bayer_ids); i++) {
+		struct clk *clk;
+
+		spec.args[0] = bayer_ids[i];
+		clk = of_clk_get_from_provider(&spec);
+		if (IS_ERR(clk)) {
+			ret = PTR_ERR(clk);
+			goto put_clocks;
+		}
+		vfe->fd_clocks[i].clk = clk;
+	}
+	ret = clk_bulk_prepare_enable(i, vfe->fd_clocks);
+	if (ret)
+		goto put_clocks;
+	of_node_put(spec.np);
+
+	return 0;
+
+put_clocks:
+	clk_bulk_put(i, vfe->fd_clocks);
+put_node:
+	of_node_put(spec.np);
+	return ret;
+}
+
+static void vfe_fd_disable_clocks(struct vfe_device *vfe)
+{
+	clk_bulk_disable_unprepare(ARRAY_SIZE(vfe->fd_clocks), vfe->fd_clocks);
+	clk_bulk_put(ARRAY_SIZE(vfe->fd_clocks), vfe->fd_clocks);
+}
+
 static int vfe_gen4_enable(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
 	struct iommu_domain *domain;
 	struct media_pad *pad;
 	struct v4l2_subdev *sensor;
+	int ret;
 
 	if (!vfe_is_fd(vfe, line->id))
 		return vfe_enable_v2(line);
@@ -256,7 +318,27 @@ static int vfe_gen4_enable(struct vfe_line *line)
 	if (!sensor->dev || !of_device_is_compatible(sensor->dev->of_node, "ovti,ov13b10"))
 		return -EINVAL;
 
-	return vfe_enable_v2(line);
+	ret = vfe_fd_enable_clocks(vfe);
+	if (ret)
+		return ret;
+
+	dev_info(vfe->camss->dev, "IFE980 FD enabled Bayer clocks\n");
+	ret = vfe_enable_v2(line);
+	if (ret)
+		vfe_fd_disable_clocks(vfe);
+
+	return ret;
+}
+
+static int vfe_gen4_disable(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	int ret = vfe_disable(line);
+
+	if (vfe_is_fd(vfe, line->id))
+		vfe_fd_disable_clocks(vfe);
+
+	return ret;
 }
 
 const struct vfe_hw_ops vfe_ops_gen4 = {
@@ -268,7 +350,7 @@ const struct vfe_hw_ops vfe_ops_gen4 = {
 	.reg_update = vfe_reg_update,
 	.reg_update_clear = vfe_reg_update_clear,
 	.subdev_init = vfe_subdev_init,
-	.vfe_disable = vfe_disable,
+	.vfe_disable = vfe_gen4_disable,
 	.vfe_enable = vfe_gen4_enable,
 	.vfe_halt = vfe_halt,
 	.vfe_wm_start = vfe_wm_start,
