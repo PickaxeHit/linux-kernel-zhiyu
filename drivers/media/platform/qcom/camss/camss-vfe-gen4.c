@@ -138,7 +138,9 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 		dev_info(vfe->camss->dev, "IFE980 FD configured write-master geometry\n");
 		writel(U32_MAX, vfe->base + 0x84);
 		writel(BIT(0), vfe->base + 0x7c);
-		vfe980_program_fd(vfe, pix->width, pix->height);
+		vfe980_program_fd(vfe, line->fmt[MSM_VFE_PAD_SINK].width,
+				  line->fmt[MSM_VFE_PAD_SINK].height,
+				  pix->width, pix->height);
 		dev_info(vfe->camss->dev, "IFE980 FD configured fixed IQ\n");
 		return;
 	}
