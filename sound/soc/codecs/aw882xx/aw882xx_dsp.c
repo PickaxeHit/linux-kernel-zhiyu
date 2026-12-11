@@ -1475,4 +1475,3 @@ void aw882xx_dsp_parse_port_id_dt(struct aw_device *aw_dev)
 						g_tx_port_id, g_rx_port_id);
 
 }
-

@@ -45,7 +45,6 @@ static unsigned int g_fade_out_time = AW_1000_US >> 1;
 static LIST_HEAD(g_dev_list);
 static DEFINE_MUTEX(g_dev_lock);
 
-static DEFINE_MUTEX(g_algo_auth_dsp_lock);
 int g_algo_auth_st;
 
 /*********************************algo auth*************************************/
@@ -70,6 +69,8 @@ static int aw_dev_get_encrypted_value(struct aw_device *aw_dev,
 }
 
 #ifdef AW_ALGO_AUTH_DSP
+static DEFINE_MUTEX(g_algo_auth_dsp_lock);
+
 int aw_dev_algo_auth_dsp_mode(struct aw_device *aw_dev, struct algo_auth_data *algo_data)
 {
 	int ret = 0;
@@ -941,7 +942,7 @@ static void aw_dev_boost_type_recover(struct aw_device *aw_dev)
 
 }
 
-void aw_dev_i2s_enable(struct aw_device *aw_dev, bool flag)
+static void aw_dev_i2s_enable(struct aw_device *aw_dev, bool flag)
 {
 	struct aw_txen_desc *txen_desc = &aw_dev->txen_desc;
 	struct aw_cali_desc *cali_desc = &aw_dev->cali_desc;
@@ -1559,7 +1560,7 @@ static int aw_dev_parse_sound_channel_dt(struct aw_device *aw_dev)
 
 }
 
-void aw_dev_parse_fade_flag_dt(struct aw_device *aw_dev)
+static void aw_dev_parse_fade_flag_dt(struct aw_device *aw_dev)
 {
 	int ret;
 	uint32_t fade_en = 0;
@@ -1590,7 +1591,7 @@ static int aw_dev_parse_dt(struct aw_device *aw_dev)
 	return ret;
 }
 
-int aw_reset_gpio_list_update_profile(struct aw_device *aw_dev)
+static int aw_reset_gpio_list_update_profile(struct aw_device *aw_dev)
 {
 	struct list_head *pos = NULL;
 	struct aw_device *aw_pa = NULL;
@@ -1679,4 +1680,3 @@ int aw882xx_dev_check_ef_lock(struct aw_device *aw_dev)
 
 	return 0;
 }
-

@@ -81,11 +81,7 @@ static struct aw_componet_codec_ops aw_componet_codec_ops = {
 	.add_codec_controls = snd_soc_add_component_controls,
 #ifdef AW_KERNEL_VER_OVER_6_18_12
 	.unregister_codec = snd_soc_unregister_component_by_driver,
-	/*
-	 * snd_soc_register_component() became a _Generic macro that dispatches on
-	 * the first argument, so it can no longer be used as a function pointer.
-	 */
-	.register_codec = snd_soc_register_component_d,
+	.register_codec = snd_soc_register_component,
 #else
 	.unregister_codec = snd_soc_unregister_component,
 	.register_codec = snd_soc_register_component,
@@ -2286,30 +2282,6 @@ static struct aw882xx *aw882xx_malloc_init(struct i2c_client *i2c)
 	return aw882xx;
 }
 
-static int aw882xx_check_rst(struct aw882xx *new_dev)
-{
-	struct list_head *pos = NULL;
-	struct aw882xx *aw882xx = NULL;
-	int cnt = 0;
-
-	if (g_aw882xx_dev_cnt == 0) {
-		new_dev->aw_pa->rst_list_flag = 0;
-		return 1;
-	}
-
-	list_for_each(pos, &g_aw882xx_list) {
-		aw882xx = list_entry(pos, struct aw882xx, list);
-		if (aw882xx->reset_gpio == new_dev->reset_gpio) {
-			new_dev->aw_pa->rst_list_flag = aw882xx->aw_pa->rst_list_flag;
-			return 0;
-		}
-		if (cnt < aw882xx->aw_pa->rst_list_flag)
-			cnt = aw882xx->aw_pa->rst_list_flag;
-	}
-	new_dev->aw_pa->rst_list_flag = cnt + 1;
-	return 1;
-}
-
 static int aw882xx_gpio_request(struct aw882xx *aw882xx)
 {
 	/* Both lines are already requested by devm_gpiod_get_optional(). */
@@ -3218,6 +3190,3 @@ module_exit(aw882xx_i2c_exit);
 
 MODULE_DESCRIPTION("ASoC AW882XX Smart PA Driver");
 MODULE_LICENSE("GPL v2");
-
-
-

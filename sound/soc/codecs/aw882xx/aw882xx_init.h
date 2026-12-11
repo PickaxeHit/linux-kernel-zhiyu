@@ -1676,4 +1676,3 @@ enum aw_chipid {
 #endif //__AW882XX_PID_2418_REG_H__
 
 #endif /*init end*/
-

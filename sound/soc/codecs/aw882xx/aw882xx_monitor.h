@@ -238,4 +238,3 @@ void aw882xx_monitor_hal_get_time(struct aw_monitor_desc *monitor_desc, uint32_t
 
 
 #endif
-

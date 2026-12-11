@@ -122,4 +122,3 @@ int aw882xx_dsp_write_algo_auth_data(struct aw_device *aw_dev,
 		char *data, unsigned int data_len);
 #endif
 #endif
-

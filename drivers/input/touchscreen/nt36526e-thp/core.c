@@ -229,22 +229,6 @@ static bool nvt_precious_register(struct device *dev, unsigned int reg)
 	return true;
 }
 
-static bool nvt_valid_frame(const u8 *payload, size_t size)
-{
-	u32 words = get_unaligned_le32(payload + 8), sum;
-	u16 crc = get_unaligned_le16(payload + 4);
-	size_t offset;
-
-	if (payload[0] != 0xa5 || words > (size - 20) / 4 ||
-	    get_unaligned_le32(payload + 16) != ~words ||
-	    get_unaligned_le16(payload + 12) != (u16)~crc)
-		return false;
-	sum = crc;
-	for (offset = 20; offset < 20 + (size_t)words * 4; offset += 2)
-		sum += get_unaligned_le16(payload + offset);
-	return !(sum & 0xffff);
-}
-
 static enum power_supply_property nvt_pen_battery_props[] = {
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_STATUS,

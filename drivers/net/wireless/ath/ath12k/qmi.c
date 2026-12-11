@@ -3610,7 +3610,7 @@ int ath12k_qmi_wlanfw_qdss_dnld_send(struct ath12k_base *ab)
 		ath12k_err(ab, "qmi failed to load qdss %s: %d\n", path, ret);
 		return ret;
 	}
-	
+
 	tmp = fw->data;
 	remaining = fw->size;
 
@@ -4087,7 +4087,7 @@ int ath12k_qmi_event_load_bdf(struct ath12k_qmi *qmi)
 		if (ret < 0) {
 			ath12k_warn(ab, "qmi failed to send qdss info req: %d\n", ret);
 			return ret;
-		}		
+		}
 	}
 
 	return ret;

@@ -236,4 +236,3 @@ int aw882xx_hw_reset(struct aw882xx *aw882xx);
 
 
 #endif
-

@@ -1498,4 +1498,3 @@ void aw882xx_monitor_deinit(struct aw_monitor_desc *monitor_desc)
 
 	sysfs_remove_group(&aw_dev->dev->kobj, &aw_monitor_attr_group);
 }
-
