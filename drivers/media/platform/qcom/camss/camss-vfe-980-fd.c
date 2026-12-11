@@ -2,7 +2,7 @@
 /*
  * Fixed SM8750 IFE2 FD profile for the TB378FC OV13B10.
  * Input: 4208x3120 SGRBG10, VC0, one exposure in context 0.
- * Output: 640x480 NV12. No sensor or per-frame statistics configuration.
+ * Output: 640x480 or 1280x960 NV12. No sensor or per-frame statistics configuration.
  */
 #include <linux/io.h>
 
@@ -14,8 +14,7 @@ struct vfe980_register {
 };
 
 /*
- * Single-context parameters. The scaler phases and CRC windows correspond
- * to the fixed geometry. Recalculate them before allowing other modes.
+ * Single-context parameters for both sizes. Program the geometry separately.
  */
 static const struct vfe980_register vfe980_fd_profile[] = {
 	/* Common input and FD throttles. */
@@ -70,7 +69,7 @@ static const struct vfe980_register vfe980_fd_profile[] = {
 	/* Bypass GTM and gamma for the initial linear capture. */
 	{ 0x6660, 0 }, { 0x6cf4, 0x400 }, { 0x6b60, 0 },
 
-	/* CST120, MNDS23 luma/chroma, and CRC13. */
+	/* CST120. */
 	{ 0x6ef4, 0x400 }, { 0x6d60, 1 },
 	{ 0x6d68, 0x750259 }, { 0x6d6c, 0x132 },
 	{ 0x6d70, 0 }, { 0x6d74, 0 }, { 0x6d78, 0 }, { 0x6d7c, 0x3ff },
@@ -78,27 +77,56 @@ static const struct vfe980_register vfe980_fd_profile[] = {
 	{ 0x6d8c, 0 }, { 0x6d90, 0 }, { 0x6d94, 0x3ff },
 	{ 0x6d98, 0x1fad1e55 }, { 0x6d9c, 0x1fe }, { 0x6da0, 0x200 },
 	{ 0x6da4, 0 }, { 0x6da8, 0 }, { 0x6dac, 0x3ff },
-	{ 0x6f60, 1 }, { 0x6f64, 0x600 }, { 0x6f68, 0x106f0c2f },
-	{ 0x6f6c, 0xc0d117da }, { 0x6f70, 0 }, { 0x6f74, 0xc0d00000 },
+	{ 0x6f60, 1 }, { 0x6f64, 0x600 },
+	{ 0x6f70, 0 },
 	{ 0x6f78, 0 }, { 0x6f7c, 0 }, { 0x6f80, 0 }, { 0x6f84, 0 },
-	{ 0x7160, 1 }, { 0x7164, 0x600 }, { 0x7168, 0x106f0c2f },
-	{ 0x716c, 0xc1a22fb4 }, { 0x7170, 0 }, { 0x7174, 0xc1a00000 },
+	{ 0x7160, 1 }, { 0x7164, 0x600 },
+	{ 0x7170, 0 },
 	{ 0x7178, 0 }, { 0x717c, 0 }, { 0x7180, 0 }, { 0x7184, 0 },
-	{ 0x7360, 0xe01 }, { 0x7368, 0x1df }, { 0x736c, 0x20281 },
+	{ 0x7360, 0xe01 },
 	{ 0x7370, 0 }, { 0x7374, 0x10 }, { 0x7378, 0 }, { 0x737c, 0 },
 	{ 0x7380, 0 }, { 0x7384, 0 }, { 0x7388, 0xff },
 	{ 0x738c, 0 }, { 0x7390, 0 }, { 0x7394, 0 },
-	{ 0x7560, 0x3e01 }, { 0x7568, 0xef }, { 0x756c, 0x10140 },
+	{ 0x7560, 0x3e01 },
 	{ 0x7570, 0 }, { 0x7574, 0x10 }, { 0x7578, 0 }, { 0x757c, 0x10 },
 	{ 0x7580, 0 }, { 0x7584, 0 }, { 0x7588, 0xff }, { 0x758c, 0xff },
 	{ 0x7590, 0 }, { 0x7594, 0 },
 };
 
-void vfe980_program_fd(struct vfe_device *vfe)
+/* Both supported modes use the interpolation setting for steps below 16. */
+static u32 vfe980_fd_phase(unsigned int input, unsigned int output)
+{
+	return 3U << 30 | DIV_ROUND_CLOSEST_ULL((u64)input << 21, output);
+}
+
+static void vfe980_fd_geometry(struct vfe_device *vfe, unsigned int width, unsigned int height)
+{
+	const u32 width_in = VFE980_FD_INPUT_WIDTH;
+	const u32 height_in = VFE980_FD_INPUT_HEIGHT;
+	const u32 source_size = (width_in - 1) << 16 | (height_in - 1);
+
+	/* MNDS supplies two extra samples on each side to the CRC. */
+	writel(source_size, vfe->base + 0x6f68);
+	writel(vfe980_fd_phase(width_in, width + 4), vfe->base + 0x6f6c);
+	writel(vfe980_fd_phase(height_in, height), vfe->base + 0x6f74);
+	writel(source_size, vfe->base + 0x7168);
+	writel(vfe980_fd_phase(width_in, width / 2 + 2), vfe->base + 0x716c);
+	writel(vfe980_fd_phase(height_in, height / 2), vfe->base + 0x7174);
+
+	/* Inclusive CRC end coordinates, with one crop pixel per side for C. */
+	writel(height - 1, vfe->base + 0x7368);
+	writel(2U << 16 | (width + 1), vfe->base + 0x736c);
+	writel(height / 2 - 1, vfe->base + 0x7568);
+	writel(1U << 16 | (width / 2), vfe->base + 0x756c);
+}
+
+void vfe980_program_fd(struct vfe_device *vfe, unsigned int width, unsigned int height)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(vfe980_fd_profile); i++)
 		writel(vfe980_fd_profile[i].value,
 		       vfe->base + vfe980_fd_profile[i].offset);
+
+	vfe980_fd_geometry(vfe, width, height);
 }

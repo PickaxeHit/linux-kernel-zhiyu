@@ -105,13 +105,14 @@ static bool vfe_is_fd(struct vfe_device *vfe, u8 line)
 	return IS_VFE_980(vfe) && !vfe_is_lite(vfe) && line == VFE_LINE_PIX;
 }
 
-static void vfe_fd_wm_start(struct vfe_device *vfe, unsigned int wm, unsigned int height)
+static void vfe_fd_wm_start(struct vfe_device *vfe, unsigned int wm,
+			    unsigned int width, unsigned int height, unsigned int stride)
 {
 	writel(0, vfe->base + VFE_BUS_WM_CFG(wm));
-	writel(VFE980_FD_WIDTH * height >> 8, vfe->base + VFE_BUS_WM_FRAME_INCR(wm));
-	writel(height << 16 | VFE980_FD_WIDTH, vfe->base + VFE_BUS_WM_IMAGE_CFG_0(wm));
+	writel(stride * height >> 8, vfe->base + VFE_BUS_WM_FRAME_INCR(wm));
+	writel(height << 16 | width, vfe->base + VFE_BUS_WM_IMAGE_CFG_0(wm));
 	writel(0, vfe->base + VFE_BUS_WM_IMAGE_CFG_1(wm));
-	writel(VFE980_FD_WIDTH, vfe->base + VFE_BUS_WM_IMAGE_CFG_2(wm));
+	writel(stride, vfe->base + VFE_BUS_WM_IMAGE_CFG_2(wm));
 	writel(VFE980_NV12_PACKER, vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
 	writel(0, vfe->base + VFE_BUS_WM_ADDR_CFG(wm));
 	writel(BIT(0), vfe->base + VFE_BUS_WM_CTXT_CFG(wm));
@@ -130,12 +131,14 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 	if (vfe_is_fd(vfe, wm)) {
 		writel(WM_CGC_OVERRIDE_ALL, vfe->base + VFE_BUS_WM_CGC_OVERRIDE);
 		writel(0, vfe->base + 0x924); /* Select write and read context 0. */
-		vfe_fd_wm_start(vfe, VFE980_FD_Y, VFE980_FD_HEIGHT);
-		vfe_fd_wm_start(vfe, VFE980_FD_C, VFE980_FD_HEIGHT / 2);
+		vfe_fd_wm_start(vfe, VFE980_FD_Y, pix->width, pix->height,
+				pix->plane_fmt[0].bytesperline);
+		vfe_fd_wm_start(vfe, VFE980_FD_C, pix->width, pix->height / 2,
+				pix->plane_fmt[0].bytesperline);
 		dev_info(vfe->camss->dev, "IFE980 FD configured write-master geometry\n");
 		writel(U32_MAX, vfe->base + 0x84);
 		writel(BIT(0), vfe->base + 0x7c);
-		vfe980_program_fd(vfe);
+		vfe980_program_fd(vfe, pix->width, pix->height);
 		dev_info(vfe->camss->dev, "IFE980 FD configured fixed IQ\n");
 		return;
 	}
@@ -186,7 +189,8 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 			  struct vfe_line *line)
 {
 	if (vfe_is_fd(vfe, wm)) {
-		u32 chroma = addr + VFE980_FD_WIDTH * VFE980_FD_HEIGHT;
+		const struct v4l2_pix_format_mplane *pix = &line->video_out.active_fmt.fmt.pix_mp;
+		u32 chroma = addr + pix->plane_fmt[0].bytesperline * pix->height;
 
 		writel(addr >> 8, vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE980_FD_Y));
 		writel(chroma >> 8, vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE980_FD_C));
