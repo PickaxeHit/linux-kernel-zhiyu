@@ -1,12 +1,32 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Fixed SM8750 IFE2 FD profile for the TB378FC OV13B10.
- * Input: 4208x3120 SBGGR10, VC0, one exposure in context 0.
- * Output: 640x480 or 1280x960 NV12. No sensor or per-frame statistics configuration.
+ * SM8750 IFE2 FD pipeline configuration and IQ parameter programming.
+ * Input: even SBGGR10 Bayer, VC0, single exposure in context 0.
+ * Output: dynamic NV12 via MNDS23 + CRC13 + WM7/WM8.
+ * IQ blocks: CC131 (3x3 CCM + WB in [G, B, R]), GLUT160 (64-entry MMIO DMI
+ * gamma LUT with ping-pong bank switching), and CST120 (RGB->YUV).
  */
 #include <linux/io.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
 
 #include "camss-vfe.h"
+
+#define VFE980_CC131_CTX_CFG		0x65f4
+#define VFE980_CC131_MODULE_CFG		0x6460
+#define VFE980_CC131_COEFF_BASE		0x6468
+
+#define VFE980_GLUT_DMI_CFG		0x6b08
+#define VFE980_GLUT_DMI_LUT_CFG		0x6b0c
+#define VFE980_GLUT_DMI_DATA		0x6b10
+#define VFE980_GLUT_DMI_BANK_CFG	0x6b58
+#define VFE980_GLUT_MOD_BANK_CFG	0x6b5c
+#define VFE980_GLUT_MODULE_CFG		0x6b60
+#define VFE980_GLUT_CTX_CFG		0x6cf4
+
+#define VFE980_CST120_CTX_CFG		0x6ef4
+#define VFE980_CST120_MODULE_CFG	0x6d60
+#define VFE980_CST120_COEFF_BASE	0x6d68
 
 struct vfe980_register {
 	u16 offset;
@@ -14,7 +34,8 @@ struct vfe980_register {
 };
 
 /*
- * Single-context parameters for both sizes. Program the geometry separately.
+ * Static single-context front-end profile. Dynamic geometry and IQ blocks
+ * (CC131, GLUT160, CST120) are programmed separately.
  */
 static const struct vfe980_register vfe980_fd_profile[] = {
 	/* Common input and FD throttles. */
@@ -22,7 +43,7 @@ static const struct vfe980_register vfe980_fd_profile[] = {
 	/* Disable the separate comp/decomp bypass branch for FD-only capture. */
 	{ 0x8ef4, 0 }, { 0x8d60, 0 },
 
-	/* Fixed BGGR input phase, with unity white balance. */
+	/* Fixed BGGR input phase, with unity defaults. */
 	{ 0xdbf4, 0 }, { 0xda60, 0x100001 },
 	{ 0xda68, 0xca }, { 0xda6c, 0x9c },
 	{ 0xda70, 0x4620462 }, { 0xda74, 0x4620462 },
@@ -42,7 +63,7 @@ static const struct vfe980_register vfe980_fd_profile[] = {
 	{ 0x78a0, 0x4001 }, { 0x78a4, 0x80 }, { 0x78a8, 0x80 },
 	{ 0x78ac, 0x66 }, { 0x78e4, 1 },
 
-	/* FD comp/decomp and identity CCM. */
+	/* FD comp/decomp. */
 	{ 0x63f4, 0x400 }, { 0x6260, 9 },
 	{ 0x6268, 0 }, { 0x626c, 0x400 }, { 0x6270, 0x4dc },
 	{ 0x6274, 0x5b8 }, { 0x6278, 0x690 }, { 0x627c, 0x76c },
@@ -61,22 +82,11 @@ static const struct vfe980_register vfe980_fd_profile[] = {
 	{ 0x6334, 0xf000e }, { 0x6338, 0xe000e }, { 0x633c, 0xe000e },
 	{ 0x6340, 0xd000e }, { 0x6344, 0xd000d }, { 0x6348, 0xd000d },
 	{ 0x634c, 0xd000d }, { 0x6350, 0xd000d },
-	{ 0x65f4, 0x400 }, { 0x6460, 1 },
-	{ 0x6468, 0x80 }, { 0x646c, 0 }, { 0x6470, 0x800000 },
-	{ 0x6474, 0 }, { 0x6478, 0 }, { 0x647c, 0x80 },
-	{ 0x6480, 0 }, { 0x6484, 0 }, { 0x6488, 0 }, { 0x648c, 0 },
 
-	/* Bypass GTM and gamma for the initial linear capture. */
-	{ 0x6660, 0 }, { 0x6cf4, 0x400 }, { 0x6b60, 0 },
+	/* Bypass GTM; GLUT160 is programmed via MMIO DMI. */
+	{ 0x6660, 0 },
 
-	/* CST120. */
-	{ 0x6ef4, 0x400 }, { 0x6d60, 1 },
-	{ 0x6d68, 0x750259 }, { 0x6d6c, 0x132 },
-	{ 0x6d70, 0 }, { 0x6d74, 0 }, { 0x6d78, 0 }, { 0x6d7c, 0x3ff },
-	{ 0x6d80, 0x1fe1eae }, { 0x6d84, 0x1f54 }, { 0x6d88, 0x200 },
-	{ 0x6d8c, 0 }, { 0x6d90, 0 }, { 0x6d94, 0x3ff },
-	{ 0x6d98, 0x1fad1e55 }, { 0x6d9c, 0x1fe }, { 0x6da0, 0x200 },
-	{ 0x6da4, 0 }, { 0x6da8, 0 }, { 0x6dac, 0x3ff },
+	/* MNDS23 and CRC13 static controls. */
 	{ 0x6f60, 1 }, { 0x6f64, 0x600 },
 	{ 0x6f70, 0 },
 	{ 0x6f78, 0 }, { 0x6f7c, 0 }, { 0x6f80, 0 }, { 0x6f84, 0 },
@@ -92,6 +102,84 @@ static const struct vfe980_register vfe980_fd_profile[] = {
 	{ 0x7580, 0 }, { 0x7584, 0 }, { 0x7588, 0xff }, { 0x758c, 0xff },
 	{ 0x7590, 0 }, { 0x7594, 0 },
 };
+
+/* Identity 3x3 CCM in Q8 (1.0 = 0x100, range -8.0..+7.996) in [G, B, R] order. */
+static const u32 vfe980_fd_default_cc131[VFE980_FD_CC131_WORDS] = {
+	0x00000100, 0x00000000,
+	0x01000000, 0x00000000,
+	0x00000000, 0x00000100,
+	0x00000000, 0x00000000, 0x00000000, 0x00000001,
+};
+
+/*
+ * 64-entry piecewise-linear sRGB (gamma 1/2.2) LUT for GLUT160:
+ * [9:0]   = 10-bit unsigned base (0..1023)
+ * [19:10] = 10-bit signed delta (next_base - base)
+ */
+static const u32 vfe980_fd_default_srgb_lut[VFE980_FD_GLUT_ENTRIES] = {
+	0x26800, 0x0e89a, 0x0acd4, 0x08cff, 0x07d22, 0x07141, 0x0655d, 0x06176,
+	0x0558e, 0x055a3, 0x04db8, 0x04dcb, 0x049de, 0x045f0, 0x04201, 0x04211,
+	0x03e21, 0x03e30, 0x03a3f, 0x03a4d, 0x0365b, 0x03a68, 0x03276, 0x03682,
+	0x0328f, 0x0329b, 0x032a7, 0x032b3, 0x02ebf, 0x02eca, 0x02ed5, 0x02ee0,
+	0x02aeb, 0x02af5, 0x02eff, 0x02b0a, 0x02714, 0x02b1d, 0x02b27, 0x02731,
+	0x02b3a, 0x02744, 0x0274d, 0x02756, 0x0275f, 0x02368, 0x02770, 0x02779,
+	0x02382, 0x0238a, 0x02792, 0x0239b, 0x023a3, 0x023ab, 0x023b3, 0x023bb,
+	0x023c3, 0x01fcb, 0x023d2, 0x01fda, 0x023e1, 0x01fe9, 0x023f0, 0x01ff8,
+};
+
+/* BT.601 10-bit full-range RGB([G, B, R]) -> YUV matrix. */
+static const u32 vfe980_fd_default_cst120[VFE980_FD_CST120_WORDS] = {
+	0x00750259, 0x00000132, 0x00000000, 0x00000000, 0x00000000, 0x000003ff,
+	0x01fe1eae, 0x00001f54, 0x00000200, 0x00000000, 0x00000000, 0x000003ff,
+	0x1fad1e55, 0x000001fe, 0x00000200, 0x00000000, 0x00000000, 0x000003ff,
+};
+
+void vfe980_fd_iq_init(struct vfe_device *vfe)
+{
+	struct vfe980_fd_iq *iq = &vfe->fd_iq;
+	unsigned int ch;
+
+	iq->pending = false;
+	iq->glut_enable = true;
+	iq->glut_bank = 0;
+	memcpy(iq->cc131, vfe980_fd_default_cc131, sizeof(iq->cc131));
+	for (ch = 0; ch < 3; ch++)
+		memcpy(iq->glut[ch], vfe980_fd_default_srgb_lut, sizeof(iq->glut[ch]));
+	memcpy(iq->cst120, vfe980_fd_default_cst120, sizeof(iq->cst120));
+}
+
+static void vfe980_fd_write_iq_locked(struct vfe_device *vfe, bool ping_pong)
+{
+	struct vfe980_fd_iq *iq = &vfe->fd_iq;
+	u8 bank = ping_pong ? (iq->glut_bank ^ 1) : 0;
+	unsigned int i, ch;
+
+	/* CC131 (3x3 CCM + linear-RGB WB). */
+	writel(0x400, vfe->base + VFE980_CC131_CTX_CFG);
+	writel(1, vfe->base + VFE980_CC131_MODULE_CFG);
+	for (i = 0; i < VFE980_FD_CC131_WORDS; i++)
+		writel(iq->cc131[i], vfe->base + VFE980_CC131_COEFF_BASE + i * 4);
+
+	/* GLUT160 (64-entry x 3 channels [G, B, R] via MMIO DMI). */
+	writel(0x400, vfe->base + VFE980_GLUT_CTX_CFG);
+	writel(bank, vfe->base + VFE980_GLUT_DMI_BANK_CFG);
+	for (ch = 0; ch < 3; ch++) {
+		writel(ch + 1, vfe->base + VFE980_GLUT_DMI_LUT_CFG);
+		writel(0, vfe->base + VFE980_GLUT_DMI_CFG);
+		for (i = 0; i < VFE980_FD_GLUT_ENTRIES; i++)
+			writel(iq->glut[ch][i], vfe->base + VFE980_GLUT_DMI_DATA);
+	}
+	writel(0, vfe->base + VFE980_GLUT_DMI_LUT_CFG);
+	writel(bank, vfe->base + VFE980_GLUT_MOD_BANK_CFG);
+	writel(iq->glut_enable ? 1 : 0, vfe->base + VFE980_GLUT_MODULE_CFG);
+	iq->glut_bank = bank;
+
+	/* CST120 (RGB -> YUV). */
+	writel(0x400, vfe->base + VFE980_CST120_CTX_CFG);
+	writel(1, vfe->base + VFE980_CST120_MODULE_CFG);
+	for (i = 0; i < VFE980_FD_CST120_WORDS; i++)
+		writel(iq->cst120[i], vfe->base + VFE980_CST120_COEFF_BASE + i * 4);
+}
 
 static u32 vfe980_fd_phase(unsigned int input, unsigned int output)
 {
@@ -135,6 +223,7 @@ void vfe980_program_fd(struct vfe_device *vfe, unsigned int in_width,
 		       unsigned int in_height, unsigned int out_width,
 		       unsigned int out_height)
 {
+	unsigned long flags;
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(vfe980_fd_profile); i++)
@@ -142,4 +231,25 @@ void vfe980_program_fd(struct vfe_device *vfe, unsigned int in_width,
 		       vfe->base + vfe980_fd_profile[i].offset);
 
 	vfe980_fd_geometry(vfe, in_width, in_height, out_width, out_height);
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	vfe->fd_iq.pending = false;
+	vfe980_fd_write_iq_locked(vfe, false);
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+}
+
+bool vfe980_fd_apply_pending_iq(struct vfe_device *vfe)
+{
+	unsigned long flags;
+	bool applied = false;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	if (vfe->fd_iq.pending) {
+		vfe980_fd_write_iq_locked(vfe, true);
+		vfe->fd_iq.pending = false;
+		applied = true;
+	}
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	return applied;
 }

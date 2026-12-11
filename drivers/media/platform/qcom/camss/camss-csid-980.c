@@ -439,6 +439,9 @@ static irqreturn_t csid_isr(int irq, void *dev)
 
 		if (ipp & INFO_RUP_DONE)
 			csid_subdev_reg_update(csid, VFE_LINE_PIX, true);
+		if ((ipp & CSID_IPP0_SOF) &&
+		    camss_vfe_fd_sof(csid->camss, csid->id))
+			__csid_rup_update(csid, VFE_LINE_PIX);
 		if (buf_done_val & CSID_FD_BUF_DONE)
 			camss_buf_done(csid->camss, csid->id, VFE_LINE_PIX);
 		dev_dbg_ratelimited(csid->camss->dev,
