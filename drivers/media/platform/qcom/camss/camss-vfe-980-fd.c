@@ -35,8 +35,8 @@ static const struct vfe980_register vfe980_fd_profile[] = {
 	{ 0xe074, 0 }, { 0xe078, 0 }, { 0xe07c, 0 },
 	{ 0xe080, 0 }, { 0xe084, 0 }, { 0xe088, 0 },
 
-	/* BDS2 demosaic. */
-	{ 0x78f4, 0 }, { 0x7760, 1 }, { 0x7794, 0x100 },
+	/* BDS2 demosaic with the GRBG pattern selector in bits 1:0. */
+	{ 0x78f4, 0 }, { 0x7760, 1 }, { 0x7794, 0x101 },
 	{ 0x7768, 0 }, { 0x776c, 0 }, { 0x7770, 0 }, { 0x7774, 0 },
 	{ 0x7778, 0 }, { 0x777c, 0 }, { 0x7780, 0 }, { 0x7784, 0 },
 	{ 0x7788, 0 }, { 0x778c, 0 }, { 0x7790, 0 },
