@@ -2125,6 +2125,14 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 
 		v4l2_set_subdevdata(sd, &vfe->line[i]);
 
+		if (vfe_line_is_980_fd(&vfe->line[i])) {
+			ret = vfe980_fd_init_ctrls(&vfe->line[i]);
+			if (ret < 0) {
+				dev_err(dev, "Failed to init FD IQ controls: %d\n", ret);
+				goto error_init;
+			}
+		}
+
 		ret = vfe_init_formats(sd, NULL);
 		if (ret < 0) {
 			dev_err(dev, "Failed to init format: %d\n", ret);
@@ -2201,12 +2209,16 @@ error_reg_subdev:
 	media_entity_cleanup(&sd->entity);
 
 error_init:
+	if (vfe_line_is_980_fd(&vfe->line[i]))
+		vfe980_fd_free_ctrls(&vfe->line[i]);
 	for (i--; i >= 0; i--) {
 		sd = &vfe->line[i].subdev;
 		video_out = &vfe->line[i].video_out;
 
 		msm_video_unregister(video_out);
 		v4l2_device_unregister_subdev(sd);
+		if (vfe_line_is_980_fd(&vfe->line[i]))
+			vfe980_fd_free_ctrls(&vfe->line[i]);
 		media_entity_cleanup(&sd->entity);
 	}
 
@@ -2230,6 +2242,8 @@ void msm_vfe_unregister_entities(struct vfe_device *vfe)
 
 		msm_video_unregister(video_out);
 		v4l2_device_unregister_subdev(sd);
+		if (vfe_line_is_980_fd(&vfe->line[i]))
+			vfe980_fd_free_ctrls(&vfe->line[i]);
 		media_entity_cleanup(&sd->entity);
 	}
 }

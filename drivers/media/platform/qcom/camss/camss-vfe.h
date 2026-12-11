@@ -14,6 +14,7 @@
 #include <linux/spinlock_types.h>
 #include <media/media-entity.h>
 #include <media/v4l2-device.h>
+#include <media/v4l2-ctrls.h>
 #include <media/v4l2-subdev.h>
 
 #include "camss-video.h"
@@ -86,6 +87,7 @@ struct vfe_output {
 struct vfe_line {
 	enum vfe_line_id id;
 	struct v4l2_subdev subdev;
+	struct v4l2_ctrl_handler ctrls;
 	struct media_pad pads[MSM_VFE_PADS_NUM];
 	struct v4l2_mbus_framefmt fmt[MSM_VFE_PADS_NUM];
 	struct v4l2_rect compose;
@@ -104,8 +106,18 @@ struct vfe_device;
 #define VFE980_FD_GLUT_ENTRIES 64
 #define VFE980_FD_CST120_WORDS 18
 
+#define VFE980_FD_DIRTY_CC131		BIT(0)
+#define VFE980_FD_DIRTY_GLUT_LUT	BIT(1)
+#define VFE980_FD_DIRTY_GLUT_EN		BIT(2)
+#define VFE980_FD_DIRTY_CST120		BIT(3)
+#define VFE980_FD_DIRTY_ALL		(VFE980_FD_DIRTY_CC131 | \
+					 VFE980_FD_DIRTY_GLUT_LUT | \
+					 VFE980_FD_DIRTY_GLUT_EN | \
+					 VFE980_FD_DIRTY_CST120)
+
 struct vfe980_fd_iq {
-	bool pending;
+	spinlock_t lock;
+	u32 dirty;
 	bool glut_enable;
 	u8 glut_bank;
 	u32 cc131[VFE980_FD_CC131_WORDS];
@@ -274,6 +286,8 @@ void vfe980_program_fd(struct vfe_device *vfe, unsigned int in_width,
 		       unsigned int in_height, unsigned int out_width,
 		       unsigned int out_height);
 bool vfe980_fd_apply_pending_iq(struct vfe_device *vfe);
+int vfe980_fd_init_ctrls(struct vfe_line *line);
+void vfe980_fd_free_ctrls(struct vfe_line *line);
 
 int vfe_get(struct vfe_device *vfe);
 void vfe_put(struct vfe_device *vfe);
