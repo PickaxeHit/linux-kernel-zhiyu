@@ -9,6 +9,8 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/iommu.h>
+#include <linux/of.h>
 
 #include "camss.h"
 #include "camss-vfe.h"
@@ -33,6 +35,8 @@
 #define VFE_BUS_WM_FRAME_INCR(n)		(BUS_REG_BASE + 0x508 + (n) * 0x100)
 #define VFE_BUS_WM_IMAGE_CFG_0(n)		(BUS_REG_BASE + 0x50C + (n) * 0x100)
 #define		WM_IMAGE_CFG_0_DEFAULT_WIDTH		(0xFFFF)
+#define VFE_BUS_WM_IMAGE_CFG_1(n)		(BUS_REG_BASE + 0x510 + (n) * 0x100)
+#define VFE_BUS_WM_ADDR_CFG(n)			(BUS_REG_BASE + 0x570 + (n) * 0x100)
 #define VFE_BUS_WM_IMAGE_CFG_2(n)		(BUS_REG_BASE + 0x514 + (n) * 0x100)
 #define		WM_IMAGE_CFG_2_DEFAULT_STRIDE		(0xFFFF)
 #define VFE_BUS_WM_PACKER_CFG(n)		(BUS_REG_BASE + 0x518 + (n) * 0x100)
@@ -90,10 +94,42 @@
  */
 #define RDI_WM(n) ((vfe_is_lite(vfe) ? 0x0 : 0x17) + (n))
 
+#define VFE980_FD_Y 7
+#define VFE980_FD_C 8
+#define VFE980_NV12_PACKER 3
+
+static bool vfe_is_fd(struct vfe_device *vfe, u8 line)
+{
+	return IS_VFE_980(vfe) && !vfe_is_lite(vfe) && line == VFE_LINE_PIX;
+}
+
+static void vfe_fd_wm_start(struct vfe_device *vfe, unsigned int wm, unsigned int height)
+{
+	writel(0, vfe->base + VFE_BUS_WM_CFG(wm));
+	writel(VFE980_FD_WIDTH * height >> 8, vfe->base + VFE_BUS_WM_FRAME_INCR(wm));
+	writel(height << 16 | VFE980_FD_WIDTH, vfe->base + VFE_BUS_WM_IMAGE_CFG_0(wm));
+	writel(0, vfe->base + VFE_BUS_WM_IMAGE_CFG_1(wm));
+	writel(VFE980_FD_WIDTH, vfe->base + VFE_BUS_WM_IMAGE_CFG_2(wm));
+	writel(VFE980_NV12_PACKER, vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
+	writel(0, vfe->base + VFE_BUS_WM_ADDR_CFG(wm));
+	writel(0, vfe->base + VFE_BUS_WM_FRAMEDROP_PERIOD(wm));
+	writel(1, vfe->base + VFE_BUS_WM_FRAMEDROP_PATTERN(wm));
+	writel(0, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(wm));
+	writel(1, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(wm));
+	writel(0, vfe->base + VFE_BUS_WM_MMU_PREFETCH_CFG(wm));
+}
+
 static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 {
 	struct v4l2_pix_format_mplane *pix =
 		&line->video_out.active_fmt.fmt.pix_mp;
+
+	if (vfe_is_fd(vfe, wm)) {
+		writel(WM_CGC_OVERRIDE_ALL, vfe->base + VFE_BUS_WM_CGC_OVERRIDE);
+		vfe_fd_wm_start(vfe, VFE980_FD_Y, VFE980_FD_HEIGHT);
+		vfe_fd_wm_start(vfe, VFE980_FD_C, VFE980_FD_HEIGHT / 2);
+		return;
+	}
 
 	wm = RDI_WM(wm);
 
@@ -127,6 +163,12 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 
 static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 {
+	if (vfe_is_fd(vfe, wm)) {
+		writel(0, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_Y));
+		writel(0, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_C));
+		return;
+	}
+
 	wm = RDI_WM(wm);
 	writel(0, vfe->base + VFE_BUS_WM_CFG(wm));
 }
@@ -134,6 +176,16 @@ static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 			  struct vfe_line *line)
 {
+	if (vfe_is_fd(vfe, wm)) {
+		u32 chroma = addr + VFE980_FD_WIDTH * VFE980_FD_HEIGHT;
+
+		writel(addr >> 8, vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE980_FD_Y));
+		writel(chroma >> 8, vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE980_FD_C));
+		writel(WM_CFG_EN, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_Y));
+		writel(WM_CFG_EN, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_C));
+		return;
+	}
+
 	wm = RDI_WM(wm);
 	writel(addr >> 8, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
 
@@ -182,6 +234,30 @@ static int vfe_halt(struct vfe_device *vfe)
 	return 0;
 }
 
+static int vfe_gen4_enable(struct vfe_line *line)
+{
+	struct vfe_device *vfe = to_vfe(line);
+	struct iommu_domain *domain;
+	struct media_pad *pad;
+	struct v4l2_subdev *sensor;
+
+	if (!vfe_is_fd(vfe, line->id))
+		return vfe_enable_v2(line);
+
+	domain = iommu_get_domain_for_dev(vfe->camss->dev);
+	if (!domain || !iommu_is_dma_domain(domain))
+		return -ENODEV;
+
+	pad = camss_find_sensor_pad(&line->subdev.entity);
+	if (!pad)
+		return -ENOLINK;
+	sensor = media_entity_to_v4l2_subdev(pad->entity);
+	if (!sensor->dev || !of_device_is_compatible(sensor->dev->of_node, "ovti,ov13b10"))
+		return -EINVAL;
+
+	return vfe_enable_v2(line);
+}
+
 const struct vfe_hw_ops vfe_ops_gen4 = {
 	.global_reset = vfe_global_reset,
 	.hw_version = vfe_hw_version,
@@ -192,7 +268,7 @@ const struct vfe_hw_ops vfe_ops_gen4 = {
 	.reg_update_clear = vfe_reg_update_clear,
 	.subdev_init = vfe_subdev_init,
 	.vfe_disable = vfe_disable,
-	.vfe_enable = vfe_enable_v2,
+	.vfe_enable = vfe_gen4_enable,
 	.vfe_halt = vfe_halt,
 	.vfe_wm_start = vfe_wm_start,
 	.vfe_wm_stop = vfe_wm_stop,
