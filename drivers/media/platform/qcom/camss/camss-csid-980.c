@@ -499,6 +499,8 @@ static int csid_reset(struct csid_device *csid)
 			val |= BIT(BUF_DONE_IRQ_STATUS_RDI_OFFSET + i);
 		}
 	}
+	if (csid->ipp_linked)
+		val |= CSID_FD_BUF_DONE;
 	writel(val, csid->base + CSID_BUF_DONE_IRQ_CLEAR);
 	writel(val, csid->base + CSID_BUF_DONE_IRQ_MASK);
 
