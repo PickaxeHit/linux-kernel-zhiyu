@@ -32,6 +32,10 @@
 #define CAMSS_CLOCK_MARGIN_NUMERATOR 105
 #define CAMSS_CLOCK_MARGIN_DENOMINATOR 100
 
+bool camss_ife980_fd;
+module_param_named(ife980_fd, camss_ife980_fd, bool, 0444);
+MODULE_PARM_DESC(ife980_fd, "Expose the experimental SM8750 IFE2 FD capture path");
+
 static const struct parent_dev_ops vfe_parent_dev_ops;
 
 static const struct camss_subdev_resources csiphy_res_kaanapali[] = {

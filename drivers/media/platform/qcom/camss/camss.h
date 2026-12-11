@@ -123,6 +123,8 @@ struct camss_resources {
 	const unsigned int vfe_num;
 };
 
+extern bool camss_ife980_fd;
+
 struct camss {
 	struct v4l2_device v4l2_dev;
 	struct v4l2_async_notifier notifier;
