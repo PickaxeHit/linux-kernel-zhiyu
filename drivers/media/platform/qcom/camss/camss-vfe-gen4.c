@@ -138,7 +138,8 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 		dev_info(vfe->camss->dev, "IFE980 FD configured write-master geometry\n");
 		writel(U32_MAX, vfe->base + 0x84);
 		writel(BIT(0), vfe->base + 0x7c);
-		vfe980_program_fd(vfe, line->fmt[MSM_VFE_PAD_SINK].width,
+		vfe980_program_fd(vfe, line->fmt[MSM_VFE_PAD_SINK].code,
+				  line->fmt[MSM_VFE_PAD_SINK].width,
 				  line->fmt[MSM_VFE_PAD_SINK].height,
 				  pix->width, pix->height);
 		dev_info(vfe->camss->dev, "IFE980 FD configured fixed IQ\n");
@@ -326,7 +327,7 @@ static int vfe_gen4_enable(struct vfe_line *line)
 	if (!pad)
 		return -ENOLINK;
 	sensor = media_entity_to_v4l2_subdev(pad->entity);
-	if (!sensor->dev || !of_device_is_compatible(sensor->dev->of_node, "ovti,ov13b10"))
+	if (!sensor->dev)
 		return -EINVAL;
 
 	ret = vfe_fd_enable_clocks(vfe);

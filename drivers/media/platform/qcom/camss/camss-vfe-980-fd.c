@@ -160,7 +160,22 @@ static void vfe980_fd_write_iq_locked(struct vfe_device *vfe, u32 dirty,
 			writel(0x400, vfe->base + VFE980_CC131_CTX_CFG);
 			writel(1, vfe->base + VFE980_CC131_MODULE_CFG);
 		}
-		for (i = 0; i < VFE980_FD_CC131_WORDS; i++)
+		for (i = 0; i < 3; i++) {
+			u32 w0 = iq->cc131[i * 2];
+			u32 w1 = iq->cc131[i * 2 + 1];
+
+			if (iq->swap_rb) {
+				u32 cg = w0 & 0xffff;
+				u32 cb = (w0 >> 16) & 0xffff;
+				u32 cr = w1 & 0xffff;
+
+				w0 = cg | (cr << 16);
+				w1 = cb;
+			}
+			writel(w0, vfe->base + VFE980_CC131_COEFF_BASE + (i * 2) * 4);
+			writel(w1, vfe->base + VFE980_CC131_COEFF_BASE + (i * 2 + 1) * 4);
+		}
+		for (i = 6; i < VFE980_FD_CC131_WORDS; i++)
 			writel(iq->cc131[i],
 			       vfe->base + VFE980_CC131_COEFF_BASE + i * 4);
 	}
@@ -236,10 +251,11 @@ static void vfe980_fd_geometry(struct vfe_device *vfe,
 	writel(1U << 16 | (width / 2), vfe->base + 0x756c);
 }
 
-void vfe980_program_fd(struct vfe_device *vfe, unsigned int in_width,
-		       unsigned int in_height, unsigned int out_width,
-		       unsigned int out_height)
+void vfe980_program_fd(struct vfe_device *vfe, u32 sink_code,
+		       unsigned int in_width, unsigned int in_height,
+		       unsigned int out_width, unsigned int out_height)
 {
+	bool is_rggb = sink_code == MEDIA_BUS_FMT_SRGGB10_1X10;
 	unsigned long flags;
 	unsigned int i;
 
@@ -247,9 +263,15 @@ void vfe980_program_fd(struct vfe_device *vfe, unsigned int in_width,
 		writel(vfe980_fd_profile[i].value,
 		       vfe->base + vfe980_fd_profile[i].offset);
 
+	if (is_rggb) {
+		writel(0xc9, vfe->base + 0xda68);
+		writel(0xac, vfe->base + 0xda6c);
+	}
+
 	vfe980_fd_geometry(vfe, in_width, in_height, out_width, out_height);
 
 	spin_lock_irqsave(&vfe->fd_iq.lock, flags);
+	vfe->fd_iq.swap_rb = is_rggb;
 	vfe->fd_iq.dirty = 0;
 	vfe980_fd_write_iq_locked(vfe, VFE980_FD_DIRTY_ALL, false);
 	spin_unlock_irqrestore(&vfe->fd_iq.lock, flags);
