@@ -23,9 +23,9 @@ static const struct vfe980_register vfe980_fd_profile[] = {
 	/* Disable the separate comp/decomp bypass branch for FD-only capture. */
 	{ 0x8ef4, 0 }, { 0x8d60, 0 },
 
-	/* Sensor demux and unity white balance. */
+	/* Match the sensor GRBG phase, with unity white balance. */
 	{ 0xdbf4, 0 }, { 0xda60, 0x100001 },
-	{ 0xda68, 0xca }, { 0xda6c, 0x9c },
+	{ 0xda68, 0x9c }, { 0xda6c, 0xca },
 	{ 0xda70, 0x4620462 }, { 0xda74, 0x4620462 },
 	{ 0xda78, 0x402 }, { 0xda7c, 0x401 },
 	{ 0xda80, 0x401 }, { 0xda84, 0x401 },
