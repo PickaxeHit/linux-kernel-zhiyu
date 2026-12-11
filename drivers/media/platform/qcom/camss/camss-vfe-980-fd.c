@@ -93,16 +93,27 @@ static const struct vfe980_register vfe980_fd_profile[] = {
 	{ 0x7590, 0 }, { 0x7594, 0 },
 };
 
-/* Both supported modes use the interpolation setting for steps below 16. */
 static u32 vfe980_fd_phase(unsigned int input, unsigned int output)
 {
-	return 3U << 30 | DIV_ROUND_CLOSEST_ULL((u64)input << 21, output);
+	u64 step = DIV_ROUND_CLOSEST_ULL((u64)input << 21, output);
+	u32 interp_reso;
+
+	if (step <= (16ULL << 21))
+		interp_reso = 3;
+	else if (step <= (32ULL << 21))
+		interp_reso = 2;
+	else if (step <= (64ULL << 21))
+		interp_reso = 1;
+	else
+		interp_reso = 0;
+
+	return (interp_reso << 30) | (u32)(step & GENMASK(28, 0));
 }
 
-static void vfe980_fd_geometry(struct vfe_device *vfe, unsigned int width, unsigned int height)
+static void vfe980_fd_geometry(struct vfe_device *vfe,
+			       unsigned int width_in, unsigned int height_in,
+			       unsigned int width, unsigned int height)
 {
-	const u32 width_in = VFE980_FD_INPUT_WIDTH;
-	const u32 height_in = VFE980_FD_INPUT_HEIGHT;
 	const u32 source_size = (width_in - 1) << 16 | (height_in - 1);
 
 	/* MNDS supplies two extra samples on each side to the CRC. */
@@ -120,7 +131,9 @@ static void vfe980_fd_geometry(struct vfe_device *vfe, unsigned int width, unsig
 	writel(1U << 16 | (width / 2), vfe->base + 0x756c);
 }
 
-void vfe980_program_fd(struct vfe_device *vfe, unsigned int width, unsigned int height)
+void vfe980_program_fd(struct vfe_device *vfe, unsigned int in_width,
+		       unsigned int in_height, unsigned int out_width,
+		       unsigned int out_height)
 {
 	unsigned int i;
 
@@ -128,5 +141,5 @@ void vfe980_program_fd(struct vfe_device *vfe, unsigned int width, unsigned int 
 		writel(vfe980_fd_profile[i].value,
 		       vfe->base + vfe980_fd_profile[i].offset);
 
-	vfe980_fd_geometry(vfe, width, height);
+	vfe980_fd_geometry(vfe, in_width, in_height, out_width, out_height);
 }

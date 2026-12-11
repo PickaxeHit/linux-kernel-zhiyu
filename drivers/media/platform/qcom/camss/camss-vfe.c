@@ -1346,12 +1346,19 @@ static void vfe_try_format(struct vfe_line *line,
 	if (vfe_line_is_980_fd(line)) {
 		if (pad == MSM_VFE_PAD_SINK) {
 			fmt->code = MEDIA_BUS_FMT_SBGGR10_1X10;
-			fmt->width = VFE980_FD_INPUT_WIDTH;
-			fmt->height = VFE980_FD_INPUT_HEIGHT;
+			fmt->width = clamp_t(u32, fmt->width, VFE980_FD_MIN_WIDTH + 4, 8190) & ~1U;
+			fmt->height = clamp_t(u32, fmt->height, VFE980_FD_MIN_HEIGHT, 8190) & ~1U;
 		} else {
+			struct v4l2_mbus_framefmt *sink_fmt =
+				__vfe_get_format(line, sd_state, MSM_VFE_PAD_SINK, which);
+			u32 max_w = sink_fmt->width > VFE980_FD_MIN_WIDTH + 4 ?
+				    (sink_fmt->width - 4) & ~1U : VFE980_FD_MIN_WIDTH;
+			u32 max_h = sink_fmt->height >= VFE980_FD_MIN_HEIGHT ?
+				    sink_fmt->height & ~7U : VFE980_FD_MIN_HEIGHT;
+
 			fmt->code = MEDIA_BUS_FMT_YUYV8_1_5X8;
-			fmt->width = line->video_out.fixed_width;
-			fmt->height = line->video_out.fixed_height;
+			fmt->width = clamp_t(u32, fmt->width, VFE980_FD_MIN_WIDTH, max_w) & ~1U;
+			fmt->height = clamp_t(u32, fmt->height, VFE980_FD_MIN_HEIGHT, max_h) & ~7U;
 		}
 		fmt->field = V4L2_FIELD_NONE;
 		fmt->colorspace = V4L2_COLORSPACE_SRGB;
@@ -1950,8 +1957,6 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 			/* Reuse the first format entry: one contiguous NV12 buffer. */
 			l->nformats = 1;
 			l->formats = formats_pix_8x16;
-			l->video_out.fixed_width = camss_ife980_fd_wide ? 1280 : 640;
-			l->video_out.fixed_height = camss_ife980_fd_wide ? 960 : 480;
 		} else if (i == VFE_LINE_PIX) {
 			l->nformats = res->vfe.formats_pix->nformats;
 			l->formats = res->vfe.formats_pix->formats;
@@ -2143,7 +2148,14 @@ int msm_vfe_register_entities(struct vfe_device *vfe,
 		}
 
 		video_out->ops = &vfe->video_ops;
-		if (i == VFE_LINE_PIX) {
+		if (vfe_line_is_980_fd(&vfe->line[i])) {
+			/*
+			 * 64-byte stride with 8-line height alignment ensures both Y
+			 * and UV plane sizes are 256-byte aligned for WM7/WM8.
+			 */
+			video_out->bpl_alignment = 64;
+			video_out->line_based = 1;
+		} else if (i == VFE_LINE_PIX) {
 			video_out->bpl_alignment = vfe_bpl_align_pix(vfe);
 			video_out->line_based = 1;
 		} else {
