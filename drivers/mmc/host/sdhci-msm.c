@@ -2988,31 +2988,28 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	host->mmc_host_ops.start_signal_voltage_switch =
 		sdhci_msm_start_signal_voltage_switch;
 	host->mmc_host_ops.execute_tuning = sdhci_msm_execute_tuning;
+	if (of_property_match_string(of_root, "lenovo,mainline-compatible",
+				     "lenovo,zhiyu") >= 0) {
+		/* The external slot needs its rails before the first CMD8. */
+		if (of_property_present(node, "vmmc-supply")) {
+			ret = devm_regulator_get_enable_optional(&pdev->dev, "vmmc");
+			if (ret) {
+				dev_err_probe(&pdev->dev, ret, "failed to enable slot VMMC\n");
+				goto pm_runtime_disable;
+			}
+		}
+		if (of_property_present(node, "vqmmc-supply")) {
+			ret = devm_regulator_get_enable_optional(&pdev->dev, "vqmmc");
+			if (ret) {
+				dev_err_probe(&pdev->dev, ret, "failed to enable slot VQMMC\n");
+				goto pm_runtime_disable;
+			}
+		}
+	}
+
 	if (of_property_read_bool(node, "supports-cqe"))
 		ret = sdhci_msm_cqe_add_host(host, pdev);
 	else
-		/*
-		 * Enable the slot's VMMC/VQMMC before the core's first card
-		 * detect.  Nothing else does it on this board: without power the
-		 * bus lines sit low (Present state bits 20..24 clear) and the
-		 * card never answers CMD8, so the first init always fails and the
-		 * slot only comes up after an unrelated driver re-probe.  The
-		 * vendor driver enables its "vdd"/"vdd-io" supplies the same way;
-		 * the core's later enable/disable pairs stay balanced because
-		 * regulator reference counts add up.
-		 */
-		if (IS_ERR_OR_NULL(host->mmc->supply.vmmc) &&
-		    IS_ERR_OR_NULL(host->mmc->supply.vqmmc))
-			mmc_regulator_get_supply(host->mmc);
-		ret = 0;
-		if (!IS_ERR_OR_NULL(host->mmc->supply.vmmc))
-			ret = regulator_enable(host->mmc->supply.vmmc);
-		if (!ret && !IS_ERR_OR_NULL(host->mmc->supply.vqmmc))
-			ret = regulator_enable(host->mmc->supply.vqmmc);
-		if (ret)
-			dev_warn(&pdev->dev, "failed to power the card slot: %d\n",
-				 ret);
-
 		ret = sdhci_add_host(host);
 	if (ret)
 		goto pm_runtime_disable;

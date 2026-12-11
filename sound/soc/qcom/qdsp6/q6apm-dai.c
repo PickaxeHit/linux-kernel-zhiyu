@@ -1262,7 +1262,9 @@ static int q6apm_dai_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	pdata->dev = dev;
-	pdata->defer_pcm_map = of_machine_is_compatible("lenovo,zhiyu");
+	pdata->defer_pcm_map = of_property_match_string(of_root,
+						       "lenovo,mainline-compatible",
+						       "lenovo,zhiyu") >= 0;
 	mutex_init(&pdata->scm_lock);
 
 	rc = of_parse_phandle_with_fixed_args(node, "iommus", 1, 0, &args);
