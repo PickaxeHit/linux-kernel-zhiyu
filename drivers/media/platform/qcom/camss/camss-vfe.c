@@ -951,6 +951,23 @@ static bool vfe_check_clock_levels(struct camss_clock *clock)
 	return false;
 }
 
+static u32 vfe_line_clock_rate(struct vfe_line *line, struct camss_clock *clock,
+			       u64 pixel_rate)
+{
+	u8 bpp;
+
+	if (line->id == VFE_LINE_PIX) {
+		if (vfe_line_is_980_fd(line) && !strcmp(clock->name, "camnoc_rt_axi"))
+			/* Bound NV12 traffic by using the full input pixel rate. */
+			return DIV_ROUND_UP_ULL(pixel_rate * 12, 64);
+		return pixel_rate;
+	}
+
+	bpp = camss_format_get_bpp(line->formats, line->nformats,
+				  line->fmt[MSM_VFE_PAD_SINK].code);
+	return pixel_rate * bpp / 64;
+}
+
 /*
  * vfe_set_clock_rates - Calculate and set clock rates on VFE module
  * @vfe: VFE device
@@ -979,22 +996,9 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 			long rate;
 
 			for (j = VFE_LINE_RDI0; j < vfe->line_num; j++) {
-				u32 tmp;
-				u8 bpp;
+				u64 rate = vfe_line_clock_rate(&vfe->line[j], clock, pixel_clock[j]);
 
-				if (j == VFE_LINE_PIX) {
-					tmp = pixel_clock[j];
-				} else {
-					struct vfe_line *l = &vfe->line[j];
-
-					bpp = camss_format_get_bpp(l->formats,
-								   l->nformats,
-								   l->fmt[MSM_VFE_PAD_SINK].code);
-					tmp = pixel_clock[j] * bpp / 64;
-				}
-
-				if (min_rate < tmp)
-					min_rate = tmp;
+				min_rate = max(min_rate, rate);
 			}
 
 			camss_add_clock_margin(&min_rate);
@@ -1060,22 +1064,9 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 			unsigned long rate;
 
 			for (j = VFE_LINE_RDI0; j < vfe->line_num; j++) {
-				u32 tmp;
-				u8 bpp;
+				u64 rate = vfe_line_clock_rate(&vfe->line[j], clock, pixel_clock[j]);
 
-				if (j == VFE_LINE_PIX) {
-					tmp = pixel_clock[j];
-				} else {
-					struct vfe_line *l = &vfe->line[j];
-
-					bpp = camss_format_get_bpp(l->formats,
-								   l->nformats,
-								   l->fmt[MSM_VFE_PAD_SINK].code);
-					tmp = pixel_clock[j] * bpp / 64;
-				}
-
-				if (min_rate < tmp)
-					min_rate = tmp;
+				min_rate = max(min_rate, rate);
 			}
 
 			camss_add_clock_margin(&min_rate);
