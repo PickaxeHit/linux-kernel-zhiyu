@@ -1345,7 +1345,8 @@ static void vfe_try_format(struct vfe_line *line,
 
 	if (vfe_line_is_980_fd(line)) {
 		if (pad == MSM_VFE_PAD_SINK) {
-			fmt->code = MEDIA_BUS_FMT_SBGGR10_1X10;
+			if (fmt->code != MEDIA_BUS_FMT_SRGGB10_1X10)
+				fmt->code = MEDIA_BUS_FMT_SBGGR10_1X10;
 			fmt->width = clamp_t(u32, fmt->width, VFE980_FD_MIN_WIDTH + 4, 8190) & ~1U;
 			fmt->height = clamp_t(u32, fmt->height, VFE980_FD_MIN_HEIGHT, 8190) & ~1U;
 		} else {
@@ -1507,9 +1508,12 @@ static int vfe_enum_mbus_code(struct v4l2_subdev *sd,
 
 	if (code->pad == MSM_VFE_PAD_SINK) {
 		if (vfe_line_is_980_fd(line)) {
-			if (code->index)
+			if (code->index == 0)
+				code->code = MEDIA_BUS_FMT_SBGGR10_1X10;
+			else if (code->index == 1)
+				code->code = MEDIA_BUS_FMT_SRGGB10_1X10;
+			else
 				return -EINVAL;
-			code->code = MEDIA_BUS_FMT_SBGGR10_1X10;
 			return 0;
 		}
 		if (code->index >= line->nformats)

@@ -119,6 +119,7 @@ struct vfe980_fd_iq {
 	spinlock_t lock;
 	u32 dirty;
 	bool glut_enable;
+	bool swap_rb;
 	u8 glut_bank;
 	u32 cc131[VFE980_FD_CC131_WORDS];
 	u32 glut[3][VFE980_FD_GLUT_ENTRIES];
@@ -282,9 +283,9 @@ extern const struct vfe_hw_ops vfe_ops_680;
 extern const struct vfe_hw_ops vfe_ops_gen3;
 extern const struct vfe_hw_ops vfe_ops_gen4;
 void vfe980_fd_iq_init(struct vfe_device *vfe);
-void vfe980_program_fd(struct vfe_device *vfe, unsigned int in_width,
-		       unsigned int in_height, unsigned int out_width,
-		       unsigned int out_height);
+void vfe980_program_fd(struct vfe_device *vfe, u32 sink_code,
+		       unsigned int in_width, unsigned int in_height,
+		       unsigned int out_width, unsigned int out_height);
 bool vfe980_fd_apply_pending_iq(struct vfe_device *vfe);
 int vfe980_fd_init_ctrls(struct vfe_line *line);
 void vfe980_fd_free_ctrls(struct vfe_line *line);
