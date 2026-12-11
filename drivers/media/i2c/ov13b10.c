@@ -1576,9 +1576,7 @@ static int ov13b10_check_hwcfg(struct ov13b10 *ov13b)
 		ov13b->supported_modes_num =
 			ARRAY_SIZE(supported_4_lanes_modes);
 		if (ov13b->tb378fc && tb378fc_bggr) {
-			/* Only the first (4208x3120) register list was validated. */
 			ov13b->bggr = true;
-			ov13b->supported_modes_num = 1;
 		}
 		break;
 
