@@ -8,6 +8,7 @@
 #include <linux/err.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/pm_runtime.h>
@@ -680,25 +681,27 @@ static const struct freq_tbl ftbl_disp_cc_mdss_mdp_clk_src[] = {
 	{ }
 };
 
+static struct clk_init_data disp_cc_mdss_mdp_init = {
+	.name = "disp_cc_mdss_mdp_clk_src",
+	.parent_data = disp_cc_parent_data_9,
+	.num_parents = ARRAY_SIZE(disp_cc_parent_data_9),
+	.flags = CLK_SET_RATE_PARENT,
+	/*
+	 * TODO: Downstream does not manage the clock directly, but
+	 * places votes via new hardware block called "cesta".
+	 * It is not clear whether such approach should be taken instead
+	 * of manual control.
+	 */
+	.ops = &clk_rcg2_shared_ops,
+};
+
 static struct clk_rcg2 disp_cc_mdss_mdp_clk_src = {
 	.cmd_rcgr = 0x8150,
 	.mnd_width = 0,
 	.hid_width = 5,
 	.parent_map = disp_cc_parent_map_9,
 	.freq_tbl = ftbl_disp_cc_mdss_mdp_clk_src,
-	.clkr.hw.init = &(const struct clk_init_data) {
-		.name = "disp_cc_mdss_mdp_clk_src",
-		.parent_data = disp_cc_parent_data_9,
-		.num_parents = ARRAY_SIZE(disp_cc_parent_data_9),
-		.flags = CLK_SET_RATE_PARENT,
-		/*
-		 * TODO: Downstream does not manage the clock directly, but
-		 * places votes via new hardware block called "cesta".
-		 * It is not clear whether such approach should be taken instead
-		 * of manual control.
-		 */
-		.ops = &clk_rcg2_shared_no_init_park_ops,
-	},
+	.clkr.hw.init = &disp_cc_mdss_mdp_init,
 };
 
 static struct clk_rcg2 disp_cc_mdss_pclk0_clk_src = {
@@ -1759,8 +1762,7 @@ static struct gdsc mdss_gdsc = {
 		.name = "mdss_gdsc",
 	},
 	.pwrsts = PWRSTS_OFF_ON,
-	/* EXPERIMENT: never power-collapse MDSS, only suspend clocks/icc */
-	.flags = POLL_CFG_GDSCR | HW_CTRL | RETAIN_FF_ENABLE | ALWAYS_ON,
+	.flags = POLL_CFG_GDSCR | HW_CTRL | RETAIN_FF_ENABLE,
 };
 
 static struct gdsc mdss_int2_gdsc = {
@@ -1918,6 +1920,13 @@ static int disp_cc_sm8750_probe(struct platform_device *pdev)
 {
 	struct regmap *regmap;
 	int ret;
+
+	/* Preserve the TB378FC bonded DSI display state across clock gating. */
+	if (of_property_match_string(of_root, "lenovo,mainline-compatible",
+				     "lenovo,zhiyu") >= 0) {
+		mdss_gdsc.pd.flags |= GENPD_FLAG_ALWAYS_ON;
+		disp_cc_mdss_mdp_init.ops = &clk_rcg2_shared_no_init_park_ops;
+	}
 
 	ret = devm_pm_runtime_enable(&pdev->dev);
 	if (ret)

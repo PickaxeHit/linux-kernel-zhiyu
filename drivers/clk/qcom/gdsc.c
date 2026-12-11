@@ -465,6 +465,9 @@ static int gdsc_init(struct gdsc *sc)
 	if (on < 0)
 		return on;
 
+	if (sc->flags & ALWAYS_ON)
+		sc->pd.flags |= GENPD_FLAG_ALWAYS_ON;
+
 	if (on) {
 		/* The regulator must be on, sync the kernel state */
 		if (sc->rsupply) {
@@ -498,7 +501,7 @@ static int gdsc_init(struct gdsc *sc)
 				goto err_disable_supply;
 		}
 
-	} else if (sc->flags & ALWAYS_ON) {
+	} else if (sc->pd.flags & GENPD_FLAG_ALWAYS_ON) {
 		/* If ALWAYS_ON GDSCs are not ON, turn them ON */
 		ret = gdsc_enable(&sc->pd);
 		if (ret)
@@ -511,8 +514,6 @@ static int gdsc_init(struct gdsc *sc)
 	else
 		gdsc_clear_mem_on(sc);
 
-	if (sc->flags & ALWAYS_ON)
-		sc->pd.flags |= GENPD_FLAG_ALWAYS_ON;
 	if (!sc->pd.power_off)
 		sc->pd.power_off = gdsc_disable;
 	if (!sc->pd.power_on)

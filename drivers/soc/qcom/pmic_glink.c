@@ -254,10 +254,10 @@ static int pmic_glink_rpmsg_probe(struct rpmsg_device *rpdev)
 				     "no pmic_glink device to attach to\n");
 
 	dev_set_drvdata(&rpdev->dev, pg);
-	/* DIAG: the ADSP was started by the bootloader before this kernel, so the
-	 * servreg/PDR "msm/adsp/charger_pd" notification is never observed.  Force
-	 * the no-PDR path so clients come up immediately. */
-	pg->pdr_available = false;
+	/* The TB378FC bootloader starts the ADSP without charger-PD discovery. */
+	pg->pdr_available = rpdev->id.driver_data &&
+		of_property_match_string(of_root, "lenovo,mainline-compatible",
+					 "lenovo,zhiyu") < 0;
 
 	guard(mutex)(&pg->state_lock);
 	pg->ept = rpdev->ept;

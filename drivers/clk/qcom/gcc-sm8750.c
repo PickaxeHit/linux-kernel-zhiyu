@@ -5,6 +5,7 @@
 
 #include <linux/clk-provider.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 
@@ -2891,13 +2892,7 @@ static struct gdsc gcc_pcie_0_gdsc = {
 		.name = "gcc_pcie_0_gdsc",
 	},
 	.pwrsts = PWRSTS_OFF_ON,
-	/*
-	 * Keep the PCIe 0 power domain powered: with a WCN endpoint present the
-	 * domain is switched off by genpd during system suspend and its enable in
-	 * the resume noirq phase times out ("status stuck at 'off'"), leaving the
-	 * whole PCIe block dead; the next access then wedges the bus (hard reset).
-	 */
-	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE | VOTABLE | ALWAYS_ON,
+	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE | VOTABLE,
 };
 
 static struct gdsc gcc_pcie_0_phy_gdsc = {
@@ -2911,13 +2906,7 @@ static struct gdsc gcc_pcie_0_phy_gdsc = {
 		.name = "gcc_pcie_0_phy_gdsc",
 	},
 	.pwrsts = PWRSTS_OFF_ON,
-	/*
-	 * Same reasoning as gcc_pcie_0_gdsc: the QMP PHY provides the PCIe
-	 * reference clock to the endpoint.  If this domain is collapsed during
-	 * system suspend the endpoint loses refclk, drops off the link and its
-	 * config space stops responding after resume.
-	 */
-	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE | VOTABLE | ALWAYS_ON,
+	.flags = POLL_CFG_GDSCR | RETAIN_FF_ENABLE | VOTABLE,
 };
 
 static struct gdsc gcc_ufs_mem_phy_gdsc = {
@@ -3251,6 +3240,13 @@ MODULE_DEVICE_TABLE(of, gcc_sm8750_match_table);
 
 static int gcc_sm8750_probe(struct platform_device *pdev)
 {
+	/* The TB378FC WCN7860 loses its PCIe link if either domain collapses. */
+	if (of_property_match_string(of_root, "lenovo,mainline-compatible",
+				     "lenovo,zhiyu") >= 0) {
+		gcc_pcie_0_gdsc.pd.flags |= GENPD_FLAG_ALWAYS_ON;
+		gcc_pcie_0_phy_gdsc.pd.flags |= GENPD_FLAG_ALWAYS_ON;
+	}
+
 	return qcom_cc_probe(pdev, &gcc_sm8750_desc);
 }
 
