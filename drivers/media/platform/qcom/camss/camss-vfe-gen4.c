@@ -132,6 +132,8 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 		vfe_fd_wm_start(vfe, VFE980_FD_Y, VFE980_FD_HEIGHT);
 		vfe_fd_wm_start(vfe, VFE980_FD_C, VFE980_FD_HEIGHT / 2);
 		dev_info(vfe->camss->dev, "IFE980 FD configured write-master geometry\n");
+		writel(U32_MAX, vfe->base + 0x84);
+		writel(BIT(0), vfe->base + 0x7c);
 		vfe980_program_fd(vfe);
 		dev_info(vfe->camss->dev, "IFE980 FD configured fixed IQ\n");
 		return;
@@ -339,8 +341,9 @@ static int vfe_gen4_disable(struct vfe_line *line)
 
 	if (vfe_is_fd(vfe, line->id))
 		dev_info(vfe->camss->dev,
-			 "IFE980 FD top=%#x bus=%#x ccif=%#x overflow=%#x image=%#x\n",
-			 readl(vfe->base + 0x88), readl(vfe->base + 0x828),
+			 "IFE980 FD top=%#x ipp=%#x bus=%#x ccif=%#x overflow=%#x image=%#x\n",
+			 readl(vfe->base + 0x88), readl(vfe->base + 0x90),
+			 readl(vfe->base + 0x828),
 			 readl(vfe->base + 0x864), readl(vfe->base + 0x868),
 			 readl(vfe->base + 0x870));
 
