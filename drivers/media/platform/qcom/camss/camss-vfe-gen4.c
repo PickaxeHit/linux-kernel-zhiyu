@@ -37,6 +37,7 @@
 #define VFE_BUS_WM_IMAGE_CFG_0(n)		(BUS_REG_BASE + 0x50C + (n) * 0x100)
 #define		WM_IMAGE_CFG_0_DEFAULT_WIDTH		(0xFFFF)
 #define VFE_BUS_WM_IMAGE_CFG_1(n)		(BUS_REG_BASE + 0x510 + (n) * 0x100)
+#define VFE_BUS_WM_CTXT_CFG(n)			(BUS_REG_BASE + 0x578 + (n) * 0x100)
 #define VFE_BUS_WM_ADDR_CFG(n)			(BUS_REG_BASE + 0x570 + (n) * 0x100)
 #define VFE_BUS_WM_IMAGE_CFG_2(n)		(BUS_REG_BASE + 0x514 + (n) * 0x100)
 #define		WM_IMAGE_CFG_2_DEFAULT_STRIDE		(0xFFFF)
@@ -113,6 +114,7 @@ static void vfe_fd_wm_start(struct vfe_device *vfe, unsigned int wm, unsigned in
 	writel(VFE980_FD_WIDTH, vfe->base + VFE_BUS_WM_IMAGE_CFG_2(wm));
 	writel(VFE980_NV12_PACKER, vfe->base + VFE_BUS_WM_PACKER_CFG(wm));
 	writel(0, vfe->base + VFE_BUS_WM_ADDR_CFG(wm));
+	writel(BIT(0), vfe->base + VFE_BUS_WM_CTXT_CFG(wm));
 	writel(0, vfe->base + VFE_BUS_WM_FRAMEDROP_PERIOD(wm));
 	writel(1, vfe->base + VFE_BUS_WM_FRAMEDROP_PATTERN(wm));
 	writel(0, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(wm));
@@ -333,7 +335,16 @@ static int vfe_gen4_enable(struct vfe_line *line)
 static int vfe_gen4_disable(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
-	int ret = vfe_disable(line);
+	int ret;
+
+	if (vfe_is_fd(vfe, line->id))
+		dev_info(vfe->camss->dev,
+			 "IFE980 FD top=%#x bus=%#x ccif=%#x overflow=%#x image=%#x\n",
+			 readl(vfe->base + 0x88), readl(vfe->base + 0x828),
+			 readl(vfe->base + 0x864), readl(vfe->base + 0x868),
+			 readl(vfe->base + 0x870));
+
+	ret = vfe_disable(line);
 
 	if (vfe_is_fd(vfe, line->id))
 		vfe_fd_disable_clocks(vfe);
