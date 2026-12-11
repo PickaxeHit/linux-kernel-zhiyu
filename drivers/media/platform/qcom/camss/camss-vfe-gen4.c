@@ -129,6 +129,7 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 
 	if (vfe_is_fd(vfe, wm)) {
 		writel(WM_CGC_OVERRIDE_ALL, vfe->base + VFE_BUS_WM_CGC_OVERRIDE);
+		writel(0, vfe->base + 0x924); /* Select write and read context 0. */
 		vfe_fd_wm_start(vfe, VFE980_FD_Y, VFE980_FD_HEIGHT);
 		vfe_fd_wm_start(vfe, VFE980_FD_C, VFE980_FD_HEIGHT / 2);
 		dev_info(vfe->camss->dev, "IFE980 FD configured write-master geometry\n");

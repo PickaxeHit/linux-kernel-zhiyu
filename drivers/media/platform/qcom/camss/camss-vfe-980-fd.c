@@ -20,7 +20,8 @@ struct vfe980_register {
 static const struct vfe980_register vfe980_fd_profile[] = {
 	/* Common input and FD throttles. */
 	{ 0x0024, 0 }, { 0x0048, 0 }, { 0x004c, 0 },
-	{ 0x0924, 0 },
+	/* Disable the separate comp/decomp bypass branch for FD-only capture. */
+	{ 0x8ef4, 0 }, { 0x8d60, 0 },
 
 	/* Sensor demux and unity white balance. */
 	{ 0xdbf4, 0 }, { 0xda60, 0x100001 },
