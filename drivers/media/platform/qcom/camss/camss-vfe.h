@@ -153,6 +153,7 @@ struct vfe_device {
 	struct camss *camss;
 	u8 id;
 	u8 line_num;
+	struct clk_bulk_data fd_clocks[3];
 	void __iomem *base;
 	void __iomem *vbif_base;
 	u32 irq;
