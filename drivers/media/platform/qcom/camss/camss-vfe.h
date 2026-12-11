@@ -98,6 +98,11 @@ struct vfe_line {
 
 struct vfe_device;
 
+#define VFE980_FD_WIDTH 640
+#define VFE980_FD_HEIGHT 480
+#define VFE980_FD_INPUT_WIDTH 4208
+#define VFE980_FD_INPUT_HEIGHT 3120
+
 struct vfe_hw_ops {
 	void (*enable_irq)(struct vfe_device *vfe);
 	void (*global_reset)(struct vfe_device *vfe);
@@ -147,6 +152,7 @@ struct vfe_subdev_resources {
 struct vfe_device {
 	struct camss *camss;
 	u8 id;
+	u8 line_num;
 	void __iomem *base;
 	void __iomem *vbif_base;
 	u32 irq;

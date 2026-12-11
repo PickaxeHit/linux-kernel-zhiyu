@@ -5434,7 +5434,7 @@ static int camss_link_entities(struct camss *camss)
 
 		for (i = 0; i < camss->ispif->line_num; i++)
 			for (k = 0; k < camss->res->vfe_num; k++)
-				for (j = 0; j < camss->vfe[k].res->line_num; j++) {
+				for (j = 0; j < camss->vfe[k].line_num; j++) {
 					struct v4l2_subdev *ispif = &camss->ispif->line[i].subdev;
 					struct v4l2_subdev *vfe = &camss->vfe[k].line[j].subdev;
 
@@ -5453,12 +5453,21 @@ static int camss_link_entities(struct camss *camss)
 	} else {
 		for (i = 0; i < camss->res->csid_num; i++)
 			for (k = 0; k < camss->res->vfe_num; k++)
-				for (j = 0; j < camss->vfe[k].res->line_num; j++) {
+				for (j = 0; j < camss->vfe[k].line_num; j++) {
 					struct v4l2_subdev *csid = &camss->csid[i].subdev;
 					struct v4l2_subdev *vfe = &camss->vfe[k].line[j].subdev;
 
+					int source_pad = MSM_CSID_PAD_FIRST_SRC + j;
+
+					if (camss_ife980_fd && camss->res->version == CAMSS_8750 &&
+					    k == 2 && j == VFE_LINE_PIX) {
+						if (i != 2)
+							continue;
+						source_pad = MSM_CSID_PAD_IPP;
+					}
+
 					ret = media_create_pad_link(&csid->entity,
-								    MSM_CSID_PAD_FIRST_SRC + j,
+								    source_pad,
 								    &vfe->entity,
 								    MSM_VFE_PAD_SINK,
 								    0);
