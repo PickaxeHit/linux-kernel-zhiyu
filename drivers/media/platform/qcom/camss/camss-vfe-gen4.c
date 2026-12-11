@@ -128,6 +128,7 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 		writel(WM_CGC_OVERRIDE_ALL, vfe->base + VFE_BUS_WM_CGC_OVERRIDE);
 		vfe_fd_wm_start(vfe, VFE980_FD_Y, VFE980_FD_HEIGHT);
 		vfe_fd_wm_start(vfe, VFE980_FD_C, VFE980_FD_HEIGHT / 2);
+		vfe980_program_fd(vfe);
 		return;
 	}
 
