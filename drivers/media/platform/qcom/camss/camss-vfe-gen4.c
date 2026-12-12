@@ -224,6 +224,9 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 		writel(chroma >> 8, vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE980_FD_C));
 		writel(WM_CFG_EN, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_Y));
 		writel(WM_CFG_EN, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_C));
+		if (vfe->fd_iq.ae_bg_cpu)
+			writel(vfe->fd_iq.ae_bg_dma >> 8,
+			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE980_FD_AE_BG));
 		return;
 	}
 
