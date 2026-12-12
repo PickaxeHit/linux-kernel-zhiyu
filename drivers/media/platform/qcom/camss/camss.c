@@ -36,7 +36,7 @@
 /* Top-level CAMSS version register */
 #define CAMSS_HW_VERSION		0x0
 
-bool camss_ife980_fd;
+bool camss_ife980_fd = true;
 module_param_named(ife980_fd, camss_ife980_fd, bool, 0444);
 MODULE_PARM_DESC(ife980_fd, "Expose the experimental SM8750 IFE0/1/2 FD capture paths");
 
