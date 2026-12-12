@@ -34,7 +34,7 @@
 
 bool camss_ife980_fd;
 module_param_named(ife980_fd, camss_ife980_fd, bool, 0444);
-MODULE_PARM_DESC(ife980_fd, "Expose the experimental SM8750 IFE2 FD capture path");
+MODULE_PARM_DESC(ife980_fd, "Expose the experimental SM8750 IFE0/1/2 FD capture paths");
 
 
 
@@ -5462,8 +5462,8 @@ static int camss_link_entities(struct camss *camss)
 					int source_pad = MSM_CSID_PAD_FIRST_SRC + j;
 
 					if (camss_ife980_fd && camss->res->version == CAMSS_8750 &&
-					    k == 2 && j == VFE_LINE_PIX) {
-						if (i != 2)
+					    !vfe_is_lite(&camss->vfe[k]) && j == VFE_LINE_PIX) {
+						if (i != k)
 							continue;
 						source_pad = MSM_CSID_PAD_IPP;
 					}

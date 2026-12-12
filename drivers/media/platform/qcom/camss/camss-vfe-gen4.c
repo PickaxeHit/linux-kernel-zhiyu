@@ -280,35 +280,56 @@ static int vfe_halt(struct vfe_device *vfe)
 
 static int vfe_fd_enable_clocks(struct vfe_device *vfe)
 {
-	static const unsigned int bayer_ids[] = {
-		CAM_CC_TFE_2_BAYER_FAST_AHB_CLK,
-		CAM_CC_TFE_2_BAYER_CLK,
-		CAM_CC_CAMNOC_RT_TFE_2_BAYER_CLK,
+	static const unsigned int bayer_ids[3][3] = {
+		[0] = {
+			CAM_CC_TFE_0_BAYER_FAST_AHB_CLK,
+			CAM_CC_TFE_0_BAYER_CLK,
+			CAM_CC_CAMNOC_RT_TFE_0_BAYER_CLK,
+		},
+		[1] = {
+			CAM_CC_TFE_1_BAYER_FAST_AHB_CLK,
+			CAM_CC_TFE_1_BAYER_CLK,
+			CAM_CC_CAMNOC_RT_TFE_1_BAYER_CLK,
+		},
+		[2] = {
+			CAM_CC_TFE_2_BAYER_FAST_AHB_CLK,
+			CAM_CC_TFE_2_BAYER_CLK,
+			CAM_CC_CAMNOC_RT_TFE_2_BAYER_CLK,
+		},
 	};
+	static const unsigned int main_ids[3] = {
+		CAM_CC_TFE_0_MAIN_CLK,
+		CAM_CC_TFE_1_MAIN_CLK,
+		CAM_CC_TFE_2_MAIN_CLK,
+	};
+	static const char *const clk_names[3] = { "vfe0", "vfe1", "vfe2" };
 	struct device_node *node = vfe->camss->dev->of_node;
 	struct of_phandle_args spec;
 	int index, ret;
 	unsigned int i;
 
+	if (vfe->id >= ARRAY_SIZE(bayer_ids))
+		return -EINVAL;
+
 	/*
-	 * The 7.3.7 board DT lists only the main IFE clocks. Use its VFE2
-	 * main clock phandle to obtain the Bayer gates from the same CAMCC.
+	 * The 7.3.7 board DT lists only the main IFE clocks. Use this VFE's
+	 * main clock phandle to obtain its Bayer gates from the same CAMCC.
 	 */
-	index = of_property_match_string(node, "clock-names", "vfe2");
+	index = of_property_match_string(node, "clock-names", clk_names[vfe->id]);
 	if (index < 0)
 		return index;
 	ret = of_parse_phandle_with_args(node, "clocks", "#clock-cells", index, &spec);
 	if (ret)
 		return ret;
-	if (spec.args_count != 1 || spec.args[0] != CAM_CC_TFE_2_MAIN_CLK) {
+	if (spec.args_count != 1 || spec.args[0] != main_ids[vfe->id]) {
 		ret = -EINVAL;
 		goto put_node;
 	}
 
-	for (i = 0; i < ARRAY_SIZE(bayer_ids); i++) {
+	for (i = 0; i < ARRAY_SIZE(bayer_ids[0]); i++) {
 		struct clk *clk;
 
-		spec.args[0] = bayer_ids[i];
+		spec.args[0] = bayer_ids[vfe->id][i];
 		clk = of_clk_get_from_provider(&spec);
 		if (IS_ERR(clk)) {
 			ret = PTR_ERR(clk);

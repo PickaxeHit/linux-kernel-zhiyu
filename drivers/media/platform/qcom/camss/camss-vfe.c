@@ -288,7 +288,7 @@ static bool vfe_line_is_980_fd(struct vfe_line *line)
 	struct vfe_device *vfe = to_vfe(line);
 
 	return line->id == VFE_LINE_PIX &&
-		vfe->camss->res->version == CAMSS_8750 && vfe->id == 2;
+		vfe->camss->res->version == CAMSS_8750 && !vfe_is_lite(vfe);
 }
 
 static u32 vfe_src_pad_code(struct vfe_line *line, u32 sink_code,
@@ -1944,7 +1944,8 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 	vfe->camss = camss;
 	vfe->id = id;
 	vfe->line_num = vfe->res->line_num;
-	if (camss_ife980_fd && camss->res->version == CAMSS_8750 && id == 2) {
+	if (camss_ife980_fd && camss->res->version == CAMSS_8750 &&
+	    !vfe_is_lite(vfe)) {
 		vfe->line_num = VFE_LINE_PIX + 1;
 		vfe980_fd_iq_init(vfe);
 	}
