@@ -38,6 +38,15 @@
 #define VFE980_LSC_RADIAL_ENTRIES	256
 #define VFE980_LSC_CTX_CFG		0xddf4
 
+#define VFE980_ABF_DMI_CFG		0xd808
+#define VFE980_ABF_DMI_LUT_CFG		0xd80c
+#define VFE980_ABF_DMI_DATA		0xd810
+#define VFE980_ABF_DMI_BANK_CFG		0xd858
+#define VFE980_ABF_MOD_BANK_CFG		0xd85c
+#define VFE980_ABF_MODULE_CFG		0xd860
+#define VFE980_ABF_MODULE_EN_VAL	0x10101
+#define VFE980_ABF_LUT_ENTRIES		64
+
 #define VFE980_AE_BG_BASE		0x5260
 #define VFE980_AE_BG_CTX_CFG		0x53f4
 
@@ -178,6 +187,8 @@ void vfe980_fd_iq_init(struct vfe_device *vfe)
 	iq->lsc_enable = false;
 	iq->glut_bank = 0;
 	iq->lsc_bank = 0;
+	iq->abf_bank = 0;
+	iq->abf_strength = 32;
 	memcpy(iq->cc131, vfe980_fd_default_cc131, sizeof(iq->cc131));
 	for (ch = 0; ch < 3; ch++)
 		memcpy(iq->glut[ch], vfe980_fd_default_srgb_lut, sizeof(iq->glut[ch]));
@@ -299,6 +310,28 @@ static void vfe980_fd_write_iq_locked(struct vfe_device *vfe, u32 dirty,
 	if (dirty & VFE980_FD_DIRTY_LSC_EN)
 		writel(iq->lsc_enable ? VFE980_LSC_MODULE_EN_VAL : 0,
 		       vfe->base + VFE980_LSC_MODULE_CFG);
+
+	if (dirty & VFE980_FD_DIRTY_ABF) {
+		if (!iq->abf_strength) {
+			writel(0, vfe->base + VFE980_ABF_MODULE_CFG);
+		} else {
+			u8 bank = ping_pong ? (iq->abf_bank ^ 1) : 0;
+
+			writel(bank, vfe->base + VFE980_ABF_DMI_BANK_CFG);
+			writel(1, vfe->base + VFE980_ABF_DMI_LUT_CFG);
+			writel(0, vfe->base + VFE980_ABF_DMI_CFG);
+			u32 inv_sigma = max_t(u32, 8U, 2048U / iq->abf_strength);
+
+			for (i = 0; i < VFE980_ABF_LUT_ENTRIES; i++)
+				writel(inv_sigma,
+				       vfe->base + VFE980_ABF_DMI_DATA);
+			writel(0, vfe->base + VFE980_ABF_DMI_LUT_CFG);
+			writel(bank, vfe->base + VFE980_ABF_MOD_BANK_CFG);
+			writel(VFE980_ABF_MODULE_EN_VAL,
+			       vfe->base + VFE980_ABF_MODULE_CFG);
+			iq->abf_bank = bank;
+		}
+	}
 }
 
 static u32 vfe980_fd_phase(unsigned int input, unsigned int output)
@@ -367,6 +400,16 @@ void vfe980_program_fd(struct vfe_device *vfe, u32 sink_code,
 			0x32103210, 0x0, 0x10100303, 0x40, 0x3ff, 0x68ae80,
 			0xa, 0x28f, 0x5c20a3c, 0xffffffff, 0xffffffff, 0x0,
 		};
+		static const u32 d900[10] = {
+			0x0, 0x0, 0x4000a0, 0x9cf, 0x9cf, 0x1f9e8,
+			0x1f7c8, 0x1000100, 0x1000100, 0x8,
+		};
+		static const u32 d928[16] = {
+			0x0, 0x0, 0x01010000, 0x02020101,
+			0x05040403, 0x0b090806, 0x14110f0d, 0x221e1a17,
+			0x37312b27, 0x524b443d, 0x746b635a, 0x9a91877d,
+			0xc0b7ada4, 0xe1d9d1c9, 0xf7f2ede7, 0xfffefdfa,
+		};
 		static const u32 lsc_dc68[23] = {
 			0xbf, 0x870087, 0xf0f0010, 0xf0f0010, 0x20002, 0x0,
 			0x1e1e0, 0x4000000, 0x40, 0x106f0000, 0xc2f0000, 0x0,
@@ -400,11 +443,14 @@ void vfe980_program_fd(struct vfe_device *vfe, u32 sink_code,
 			writel(d4d4[i], vfe->base + 0xd4d4 + i * 4);
 		writel(0, vfe->base + 0xd5ec);
 		writel(0, vfe->base + 0xd9f4);
-		writel(0, vfe->base + 0xd858);
-		writel(0, vfe->base + 0xd85c);
-		writel(0x10101, vfe->base + 0xd860);
+		writel(0, vfe->base + 0xd864);
+		writel(0, vfe->base + 0xd868);
 		for (i = 0; i < ARRAY_SIZE(d870); i++)
 			writel(d870[i], vfe->base + 0xd870 + i * 4);
+		for (i = 0; i < ARRAY_SIZE(d900); i++)
+			writel(d900[i], vfe->base + 0xd900 + i * 4);
+		for (i = 0; i < ARRAY_SIZE(d928); i++)
+			writel(d928[i], vfe->base + 0xd928 + i * 4);
 
 		/* LSC502 (0xdc00) static + dynamic frame geometry. */
 		writel(0, vfe->base + VFE980_LSC_CTX_CFG);
@@ -477,6 +523,7 @@ bool vfe980_fd_apply_pending_iq(struct vfe_device *vfe)
 #define V4L2_CID_QCOM_IFE980_LSC502_ENABLE	(V4L2_CID_USER_BASE + 0x1003)
 #define V4L2_CID_QCOM_IFE980_LSC502_MESH	(V4L2_CID_USER_BASE + 0x1004)
 #define V4L2_CID_QCOM_IFE980_AE_BG_STATS	(V4L2_CID_USER_BASE + 0x1005)
+#define V4L2_CID_QCOM_IFE980_ABF451_STRENGTH	(V4L2_CID_USER_BASE + 0x1006)
 
 static int vfe980_fd_s_ctrl(struct v4l2_ctrl *ctrl)
 {
@@ -519,6 +566,10 @@ static int vfe980_fd_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_QCOM_IFE980_LSC502_MESH:
 		memcpy(iq->lsc_mesh, ctrl->p_new.p_u16, sizeof(iq->lsc_mesh));
 		iq->dirty |= VFE980_FD_DIRTY_LSC_MESH;
+		break;
+	case V4L2_CID_QCOM_IFE980_ABF451_STRENGTH:
+		iq->abf_strength = ctrl->val;
+		iq->dirty |= VFE980_FD_DIRTY_ABF;
 		break;
 	default:
 		spin_unlock_irqrestore(&iq->lock, flags);
@@ -612,6 +663,17 @@ static const struct v4l2_ctrl_config vfe980_fd_lsc502_mesh_ctrl = {
 	.dims = { VFE980_FD_LSC_CHANNELS, VFE980_FD_LSC_MESH_NODES },
 };
 
+static const struct v4l2_ctrl_config vfe980_fd_abf451_strength_ctrl = {
+	.ops = &vfe980_fd_ctrl_ops,
+	.id = V4L2_CID_QCOM_IFE980_ABF451_STRENGTH,
+	.name = "IFE980 ABF451 Strength",
+	.type = V4L2_CTRL_TYPE_INTEGER,
+	.min = 0,
+	.max = 100,
+	.step = 1,
+	.def = 32,
+};
+
 static const struct v4l2_ctrl_config vfe980_fd_ae_bg_stats_ctrl = {
 	.ops = &vfe980_fd_ctrl_ops,
 	.id = V4L2_CID_QCOM_IFE980_AE_BG_STATS,
@@ -630,7 +692,7 @@ int vfe980_fd_init_ctrls(struct vfe_line *line)
 	struct v4l2_ctrl *cc131_ctrl, *glut_ctrl, *lsc_ctrl;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(&line->ctrls, 8);
+	ret = v4l2_ctrl_handler_init(&line->ctrls, 9);
 	if (ret)
 		return ret;
 
@@ -644,6 +706,7 @@ int vfe980_fd_init_ctrls(struct vfe_line *line)
 	v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_lsc502_enable_ctrl, NULL);
 	lsc_ctrl = v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_lsc502_mesh_ctrl, NULL);
 	v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_ae_bg_stats_ctrl, NULL);
+	v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_abf451_strength_ctrl, NULL);
 
 	if (line->ctrls.error) {
 		ret = line->ctrls.error;

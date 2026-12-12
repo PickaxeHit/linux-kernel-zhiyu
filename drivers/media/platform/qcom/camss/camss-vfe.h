@@ -124,12 +124,14 @@ struct vfe_device;
 #define VFE980_FD_DIRTY_CST120		BIT(3)
 #define VFE980_FD_DIRTY_LSC_MESH	BIT(4)
 #define VFE980_FD_DIRTY_LSC_EN		BIT(5)
+#define VFE980_FD_DIRTY_ABF		BIT(6)
 #define VFE980_FD_DIRTY_ALL		(VFE980_FD_DIRTY_CC131 | \
 					 VFE980_FD_DIRTY_GLUT_LUT | \
 					 VFE980_FD_DIRTY_GLUT_EN | \
 					 VFE980_FD_DIRTY_CST120 | \
 					 VFE980_FD_DIRTY_LSC_MESH | \
-					 VFE980_FD_DIRTY_LSC_EN)
+					 VFE980_FD_DIRTY_LSC_EN | \
+					 VFE980_FD_DIRTY_ABF)
 
 struct vfe980_fd_iq {
 	spinlock_t lock;
@@ -139,6 +141,8 @@ struct vfe980_fd_iq {
 	bool swap_rb;
 	u8 glut_bank;
 	u8 lsc_bank;
+	u8 abf_bank;
+	u32 abf_strength;
 	u32 cc131[VFE980_FD_CC131_WORDS];
 	u32 glut[3][VFE980_FD_GLUT_ENTRIES];
 	u32 cst120[VFE980_FD_CST120_WORDS];
