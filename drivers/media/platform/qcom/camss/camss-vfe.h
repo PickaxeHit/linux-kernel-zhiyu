@@ -111,6 +111,12 @@ struct vfe_device;
 #define VFE980_FD_LSC_CHANNELS 4
 #define VFE980_FD_LSC_GAIN_UNITY 0x0400
 #define VFE980_FD_LSC_GAIN_MAX 0x3fff
+#define VFE980_FD_AE_BG_GRID_W 16
+#define VFE980_FD_AE_BG_GRID_H 16
+#define VFE980_FD_AE_BG_CELLS (VFE980_FD_AE_BG_GRID_W * VFE980_FD_AE_BG_GRID_H)
+#define VFE980_FD_AE_BG_CELL_WORDS 20
+#define VFE980_FD_AE_BG_WORDS (VFE980_FD_AE_BG_CELLS * VFE980_FD_AE_BG_CELL_WORDS)
+#define VFE980_FD_AE_BG_BUF_SIZE (VFE980_FD_AE_BG_WORDS * sizeof(u32))
 
 #define VFE980_FD_DIRTY_CC131		BIT(0)
 #define VFE980_FD_DIRTY_GLUT_LUT	BIT(1)
@@ -137,6 +143,9 @@ struct vfe980_fd_iq {
 	u32 glut[3][VFE980_FD_GLUT_ENTRIES];
 	u32 cst120[VFE980_FD_CST120_WORDS];
 	u16 lsc_mesh[VFE980_FD_LSC_CHANNELS][VFE980_FD_LSC_MESH_NODES];
+	u32 *ae_bg_cpu;
+	dma_addr_t ae_bg_dma;
+	u32 *ae_bg_snapshot;
 };
 
 struct vfe_hw_ops {

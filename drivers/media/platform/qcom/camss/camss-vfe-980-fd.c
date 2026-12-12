@@ -38,6 +38,9 @@
 #define VFE980_LSC_RADIAL_ENTRIES	256
 #define VFE980_LSC_CTX_CFG		0xddf4
 
+#define VFE980_AE_BG_BASE		0x5260
+#define VFE980_AE_BG_CTX_CFG		0x53f4
+
 struct vfe980_register {
 	u16 offset;
 	u32 value;
@@ -406,6 +409,28 @@ void vfe980_program_fd(struct vfe_device *vfe, u32 sink_code,
 			writel(lsc_dcc4[i], vfe->base + 0xdcc4 + i * 4);
 	}
 
+	{
+		u32 rgn_w = (in_width / VFE980_FD_AE_BG_GRID_W) & ~1U;
+		u32 rgn_h = (in_height / VFE980_FD_AE_BG_GRID_H) & ~1U;
+		u32 h_off = ((in_width - rgn_w * VFE980_FD_AE_BG_GRID_W) / 2) & ~1U;
+		u32 v_off = ((in_height - rgn_h * VFE980_FD_AE_BG_GRID_H) / 2) & ~1U;
+		u32 ae_bg[19] = {
+			0xffff0001, 0x0, 0x20905,
+			((VFE980_FD_AE_BG_GRID_W - 1) << 16) | h_off,
+			rgn_w - 1,
+			((VFE980_FD_AE_BG_GRID_H - 1) << 16) | v_off,
+			rgn_h - 1,
+			0x0,
+			0x3fff, 0x3fff, 0x3fff, 0x3fff, 0x3fff,
+			0x0, 0x0, 0x0, 0x0, 0x0,
+			0x800,
+		};
+
+		writel(0, vfe->base + VFE980_AE_BG_CTX_CFG);
+		for (i = 0; i < ARRAY_SIZE(ae_bg); i++)
+			writel(ae_bg[i], vfe->base + VFE980_AE_BG_BASE + i * 4);
+	}
+
 	vfe980_fd_geometry(vfe, in_width, in_height, out_width, out_height);
 
 	spin_lock_irqsave(&vfe->fd_iq.lock, flags);
@@ -436,6 +461,7 @@ bool vfe980_fd_apply_pending_iq(struct vfe_device *vfe)
 #define V4L2_CID_QCOM_IFE980_GLUT160_ENABLE	(V4L2_CID_USER_BASE + 0x1002)
 #define V4L2_CID_QCOM_IFE980_LSC502_ENABLE	(V4L2_CID_USER_BASE + 0x1003)
 #define V4L2_CID_QCOM_IFE980_LSC502_MESH	(V4L2_CID_USER_BASE + 0x1004)
+#define V4L2_CID_QCOM_IFE980_AE_BG_STATS	(V4L2_CID_USER_BASE + 0x1005)
 
 static int vfe980_fd_s_ctrl(struct v4l2_ctrl *ctrl)
 {
@@ -488,7 +514,30 @@ static int vfe980_fd_s_ctrl(struct v4l2_ctrl *ctrl)
 	return 0;
 }
 
+static int vfe980_fd_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct vfe_line *line = container_of(ctrl->handler, struct vfe_line, ctrls);
+	struct vfe_device *vfe = to_vfe(line);
+	struct vfe980_fd_iq *iq = &vfe->fd_iq;
+	unsigned long flags;
+
+	if (ctrl->id != V4L2_CID_QCOM_IFE980_AE_BG_STATS)
+		return -EINVAL;
+
+	spin_lock_irqsave(&iq->lock, flags);
+	if (iq->ae_bg_cpu)
+		memcpy(ctrl->p_new.p_u32, iq->ae_bg_cpu, VFE980_FD_AE_BG_BUF_SIZE);
+	else if (iq->ae_bg_snapshot)
+		memcpy(ctrl->p_new.p_u32, iq->ae_bg_snapshot, VFE980_FD_AE_BG_BUF_SIZE);
+	else
+		memset(ctrl->p_new.p_u32, 0, VFE980_FD_AE_BG_BUF_SIZE);
+	spin_unlock_irqrestore(&iq->lock, flags);
+
+	return 0;
+}
+
 static const struct v4l2_ctrl_ops vfe980_fd_ctrl_ops = {
+	.g_volatile_ctrl = vfe980_fd_g_volatile_ctrl,
 	.s_ctrl = vfe980_fd_s_ctrl,
 };
 
@@ -548,13 +597,25 @@ static const struct v4l2_ctrl_config vfe980_fd_lsc502_mesh_ctrl = {
 	.dims = { VFE980_FD_LSC_CHANNELS, VFE980_FD_LSC_MESH_NODES },
 };
 
+static const struct v4l2_ctrl_config vfe980_fd_ae_bg_stats_ctrl = {
+	.ops = &vfe980_fd_ctrl_ops,
+	.id = V4L2_CID_QCOM_IFE980_AE_BG_STATS,
+	.name = "IFE980 AE BG Stats",
+	.type = V4L2_CTRL_TYPE_U32,
+	.flags = V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_READ_ONLY,
+	.min = 0,
+	.max = U32_MAX,
+	.step = 1,
+	.dims = { VFE980_FD_AE_BG_CELLS, VFE980_FD_AE_BG_CELL_WORDS },
+};
+
 int vfe980_fd_init_ctrls(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
 	struct v4l2_ctrl *cc131_ctrl, *glut_ctrl, *lsc_ctrl;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(&line->ctrls, 7);
+	ret = v4l2_ctrl_handler_init(&line->ctrls, 8);
 	if (ret)
 		return ret;
 
@@ -567,6 +628,7 @@ int vfe980_fd_init_ctrls(struct vfe_line *line)
 	v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_glut160_enable_ctrl, NULL);
 	v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_lsc502_enable_ctrl, NULL);
 	lsc_ctrl = v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_lsc502_mesh_ctrl, NULL);
+	v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_ae_bg_stats_ctrl, NULL);
 
 	if (line->ctrls.error) {
 		ret = line->ctrls.error;

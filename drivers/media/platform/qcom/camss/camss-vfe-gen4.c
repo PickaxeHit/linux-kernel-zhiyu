@@ -9,6 +9,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/dma-mapping.h>
 #include <linux/iommu.h>
 #include <linux/of.h>
 #include <dt-bindings/clock/qcom,sm8750-camcc.h>
@@ -98,7 +99,9 @@
 
 #define VFE980_FD_Y 7
 #define VFE980_FD_C 8
+#define VFE980_FD_AE_BG 10
 #define VFE980_NV12_PACKER 3
+#define VFE980_PLAIN64_PACKER 10
 
 static bool vfe_is_fd(struct vfe_device *vfe, u8 line)
 {
@@ -135,6 +138,27 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 				pix->plane_fmt[0].bytesperline);
 		vfe_fd_wm_start(vfe, VFE980_FD_C, pix->width, pix->height / 2,
 				pix->plane_fmt[0].bytesperline);
+		if (vfe->fd_iq.ae_bg_cpu) {
+			writel(0, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_AE_BG));
+			writel(VFE980_FD_AE_BG_BUF_SIZE >> 8,
+			       vfe->base + VFE_BUS_WM_FRAME_INCR(VFE980_FD_AE_BG));
+			writel(0, vfe->base + VFE_BUS_WM_IMAGE_CFG_0(VFE980_FD_AE_BG));
+			writel(0, vfe->base + VFE_BUS_WM_IMAGE_CFG_1(VFE980_FD_AE_BG));
+			writel(1, vfe->base + VFE_BUS_WM_IMAGE_CFG_2(VFE980_FD_AE_BG));
+			writel(VFE980_PLAIN64_PACKER,
+			       vfe->base + VFE_BUS_WM_PACKER_CFG(VFE980_FD_AE_BG));
+			writel(0, vfe->base + VFE_BUS_WM_ADDR_CFG(VFE980_FD_AE_BG));
+			writel(BIT(0), vfe->base + VFE_BUS_WM_CTXT_CFG(VFE980_FD_AE_BG));
+			writel(0, vfe->base + VFE_BUS_WM_FRAMEDROP_PERIOD(VFE980_FD_AE_BG));
+			writel(1, vfe->base + VFE_BUS_WM_FRAMEDROP_PATTERN(VFE980_FD_AE_BG));
+			writel(0, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(VFE980_FD_AE_BG));
+			writel(1, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(VFE980_FD_AE_BG));
+			writel(0, vfe->base + VFE_BUS_WM_MMU_PREFETCH_CFG(VFE980_FD_AE_BG));
+			writel(vfe->fd_iq.ae_bg_dma >> 8,
+			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE980_FD_AE_BG));
+			writel(WM_CFG_EN | WM_CFG_MODE,
+			       vfe->base + VFE_BUS_WM_CFG(VFE980_FD_AE_BG));
+		}
 		dev_info(vfe->camss->dev, "IFE980 FD configured write-master geometry\n");
 		writel(U32_MAX, vfe->base + 0x84);
 		writel(BIT(0), vfe->base + 0x7c);
@@ -181,6 +205,7 @@ static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 	if (vfe_is_fd(vfe, wm)) {
 		writel(0, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_Y));
 		writel(0, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_C));
+		writel(0, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_AE_BG));
 		return;
 	}
 
@@ -334,10 +359,34 @@ static int vfe_gen4_enable(struct vfe_line *line)
 	if (ret)
 		return ret;
 
+	if (!vfe->fd_iq.ae_bg_snapshot) {
+		vfe->fd_iq.ae_bg_snapshot = devm_kzalloc(vfe->camss->dev,
+							 VFE980_FD_AE_BG_BUF_SIZE,
+							 GFP_KERNEL);
+		if (!vfe->fd_iq.ae_bg_snapshot) {
+			vfe_fd_disable_clocks(vfe);
+			return -ENOMEM;
+		}
+	}
+
+	vfe->fd_iq.ae_bg_cpu = dma_alloc_coherent(vfe->camss->dev,
+						  VFE980_FD_AE_BG_BUF_SIZE,
+						  &vfe->fd_iq.ae_bg_dma,
+						  GFP_KERNEL);
+	if (!vfe->fd_iq.ae_bg_cpu) {
+		vfe_fd_disable_clocks(vfe);
+		return -ENOMEM;
+	}
+
 	dev_info(vfe->camss->dev, "IFE980 FD enabled Bayer clocks\n");
 	ret = vfe_enable_v2(line);
-	if (ret)
+	if (ret) {
+		dma_free_coherent(vfe->camss->dev, VFE980_FD_AE_BG_BUF_SIZE,
+				  vfe->fd_iq.ae_bg_cpu, vfe->fd_iq.ae_bg_dma);
+		vfe->fd_iq.ae_bg_cpu = NULL;
+		vfe->fd_iq.ae_bg_dma = 0;
 		vfe_fd_disable_clocks(vfe);
+	}
 
 	return ret;
 }
@@ -357,8 +406,26 @@ static int vfe_gen4_disable(struct vfe_line *line)
 
 	ret = vfe_disable(line);
 
-	if (vfe_is_fd(vfe, line->id))
+	if (vfe_is_fd(vfe, line->id)) {
+		unsigned long flags;
+		u32 *ae_cpu;
+		dma_addr_t ae_dma;
+
+		spin_lock_irqsave(&vfe->fd_iq.lock, flags);
+		ae_cpu = vfe->fd_iq.ae_bg_cpu;
+		ae_dma = vfe->fd_iq.ae_bg_dma;
+		if (ae_cpu && vfe->fd_iq.ae_bg_snapshot)
+			memcpy(vfe->fd_iq.ae_bg_snapshot, ae_cpu,
+			       VFE980_FD_AE_BG_BUF_SIZE);
+		vfe->fd_iq.ae_bg_cpu = NULL;
+		vfe->fd_iq.ae_bg_dma = 0;
+		spin_unlock_irqrestore(&vfe->fd_iq.lock, flags);
+
+		if (ae_cpu)
+			dma_free_coherent(vfe->camss->dev, VFE980_FD_AE_BG_BUF_SIZE,
+					  ae_cpu, ae_dma);
 		vfe_fd_disable_clocks(vfe);
+	}
 
 	return ret;
 }
