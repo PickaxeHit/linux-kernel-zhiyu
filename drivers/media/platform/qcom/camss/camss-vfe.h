@@ -105,25 +105,38 @@ struct vfe_device;
 #define VFE980_FD_CC131_WORDS 10
 #define VFE980_FD_GLUT_ENTRIES 64
 #define VFE980_FD_CST120_WORDS 18
+#define VFE980_FD_LSC_MESH_W 17
+#define VFE980_FD_LSC_MESH_H 13
+#define VFE980_FD_LSC_MESH_NODES (VFE980_FD_LSC_MESH_W * VFE980_FD_LSC_MESH_H)
+#define VFE980_FD_LSC_CHANNELS 4
+#define VFE980_FD_LSC_GAIN_UNITY 0x0400
+#define VFE980_FD_LSC_GAIN_MAX 0x3fff
 
 #define VFE980_FD_DIRTY_CC131		BIT(0)
 #define VFE980_FD_DIRTY_GLUT_LUT	BIT(1)
 #define VFE980_FD_DIRTY_GLUT_EN		BIT(2)
 #define VFE980_FD_DIRTY_CST120		BIT(3)
+#define VFE980_FD_DIRTY_LSC_MESH	BIT(4)
+#define VFE980_FD_DIRTY_LSC_EN		BIT(5)
 #define VFE980_FD_DIRTY_ALL		(VFE980_FD_DIRTY_CC131 | \
 					 VFE980_FD_DIRTY_GLUT_LUT | \
 					 VFE980_FD_DIRTY_GLUT_EN | \
-					 VFE980_FD_DIRTY_CST120)
+					 VFE980_FD_DIRTY_CST120 | \
+					 VFE980_FD_DIRTY_LSC_MESH | \
+					 VFE980_FD_DIRTY_LSC_EN)
 
 struct vfe980_fd_iq {
 	spinlock_t lock;
 	u32 dirty;
 	bool glut_enable;
+	bool lsc_enable;
 	bool swap_rb;
 	u8 glut_bank;
+	u8 lsc_bank;
 	u32 cc131[VFE980_FD_CC131_WORDS];
 	u32 glut[3][VFE980_FD_GLUT_ENTRIES];
 	u32 cst120[VFE980_FD_CST120_WORDS];
+	u16 lsc_mesh[VFE980_FD_LSC_CHANNELS][VFE980_FD_LSC_MESH_NODES];
 };
 
 struct vfe_hw_ops {
