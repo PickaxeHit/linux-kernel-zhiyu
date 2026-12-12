@@ -68,6 +68,26 @@ static const struct vfe980_register vfe980_fd_profile[] = {
 	{ 0xe074, 0 }, { 0xe078, 0 }, { 0xe07c, 0 },
 	{ 0xe080, 0 }, { 0xe084, 0 }, { 0xe088, 0 },
 
+	/* Front-end compander (CompDecomp20 type 2): 14-bit linear -> companded. */
+	{ 0xe3f4, 0 }, { 0xe260, 9 },
+	{ 0xe268, 0x0 }, { 0xe26c, 0x400 }, { 0xe270, 0x5e8 },
+	{ 0xe274, 0x830 }, { 0xe278, 0xac8 }, { 0xe27c, 0xdcc },
+	{ 0xe280, 0x112c }, { 0xe284, 0x14ec }, { 0xe288, 0x18f8 },
+	{ 0xe28c, 0x1d74 }, { 0xe290, 0x224c }, { 0xe294, 0x2784 },
+	{ 0xe298, 0x2d1c }, { 0xe29c, 0x32f8 }, { 0xe2a0, 0x394c },
+	{ 0xe2b4, 0x0 }, { 0xe2b8, 0x0 }, { 0xe2bc, 0x100 },
+	{ 0xe2c0, 0x137 }, { 0xe2c4, 0x16e }, { 0xe2c8, 0x1a4 },
+	{ 0xe2cc, 0x1db }, { 0xe2d0, 0x212 }, { 0xe2d4, 0x249 },
+	{ 0xe2d8, 0x27f }, { 0xe2dc, 0x2b6 }, { 0xe2e0, 0x2ed },
+	{ 0xe2e4, 0x324 }, { 0xe2e8, 0x35b }, { 0xe2ec, 0x391 },
+	{ 0xe2f0, 0x3c8 },
+	{ 0xe300, 0x20000000 }, { 0xe304, 0x303839b4 }, { 0xe308, 0x247a29a3 },
+	{ 0xe30c, 0x3aab2098 }, { 0xe310, 0x310f3560 }, { 0xe314, 0x2a282d6b },
+	{ 0xe318, 0x24dd2754 }, { 0xe31c, 0x20d722c4 },
+	{ 0xe334, 0xf000e }, { 0xe338, 0x110011 }, { 0xe33c, 0x110011 },
+	{ 0xe340, 0x120011 }, { 0xe344, 0x120012 }, { 0xe348, 0x120012 },
+	{ 0xe34c, 0x120012 }, { 0xe350, 0x120012 },
+
 	/* BDS2 demosaic. */
 	{ 0x78f4, 0 }, { 0x7760, 1 }, { 0x7794, 0x100 },
 	{ 0x7768, 0 }, { 0x776c, 0 }, { 0x7770, 0 }, { 0x7774, 0 },
@@ -182,19 +202,14 @@ static void vfe980_fd_write_iq_locked(struct vfe_device *vfe, u32 dirty,
 			writel(1, vfe->base + VFE980_CC131_MODULE_CFG);
 		}
 		for (i = 0; i < 3; i++) {
-			u32 w0 = iq->cc131[i * 2];
-			u32 w1 = iq->cc131[i * 2 + 1];
+			unsigned int src = i;
 
-			if (iq->swap_rb) {
-				u32 cg = w0 & 0xffff;
-				u32 cb = (w0 >> 16) & 0xffff;
-				u32 cr = w1 & 0xffff;
-
-				w0 = cg | (cr << 16);
-				w1 = cb;
-			}
-			writel(w0, vfe->base + VFE980_CC131_COEFF_BASE + (i * 2) * 4);
-			writel(w1, vfe->base + VFE980_CC131_COEFF_BASE + (i * 2 + 1) * 4);
+			if (iq->swap_rb && i > 0)
+				src = 3 - i;
+			writel(iq->cc131[src * 2],
+			       vfe->base + VFE980_CC131_COEFF_BASE + (i * 2) * 4);
+			writel(iq->cc131[src * 2 + 1],
+			       vfe->base + VFE980_CC131_COEFF_BASE + (i * 2 + 1) * 4);
 		}
 		for (i = 6; i < VFE980_FD_CC131_WORDS; i++)
 			writel(iq->cc131[i],
@@ -362,8 +377,8 @@ void vfe980_program_fd(struct vfe_device *vfe, u32 sink_code,
 			0x0, 0x0, 0x15133, 0x10001f93, 0x19120000,
 			0x2030c, 0x101010, 0x3fff, 0xc00,
 		};
-		u32 blk_w = DIV_ROUND_UP(in_width / 2, VFE980_FD_LSC_MESH_W - 1);
-		u32 blk_h = DIV_ROUND_UP(in_height / 2, VFE980_FD_LSC_MESH_H - 1);
+		u32 blk_w = ALIGN(DIV_ROUND_UP(in_width / 2, VFE980_FD_LSC_MESH_W - 1), 4);
+		u32 blk_h = ALIGN(DIV_ROUND_UP(in_height / 2, VFE980_FD_LSC_MESH_H - 1), 4);
 
 		/* Bayer front-end (0xd000/0xd400/0xd800); clears IPP violation. */
 		writel(0, vfe->base + 0xd058);
