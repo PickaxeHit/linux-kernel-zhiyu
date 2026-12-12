@@ -989,7 +989,7 @@ static int csid_get_format(struct v4l2_subdev *sd,
 static unsigned int csid_num_pads(struct csid_device *csid)
 {
 	if (camss_ife980_fd && csid->camss->res->version == CAMSS_8750 &&
-	    csid->id == 2)
+	    !csid_is_lite(csid))
 		return MSM_CSID_MAX_PADS;
 
 	return MSM_CSID_PADS_NUM;
