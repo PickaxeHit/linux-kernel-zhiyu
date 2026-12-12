@@ -103,6 +103,9 @@ struct vfe_device;
 #define VFE980_FD_MIN_WIDTH 64
 #define VFE980_FD_MIN_HEIGHT 48
 #define VFE980_FD_CC131_WORDS 10
+#define VFE980_FD_WB141_WORDS 3
+#define VFE980_FD_WB141_GAIN_UNITY 0x0400
+#define VFE980_FD_WB141_GAIN_MAX 0x7fff
 #define VFE980_FD_GLUT_ENTRIES 64
 #define VFE980_FD_CST120_WORDS 18
 #define VFE980_FD_LSC_MESH_W 17
@@ -125,13 +128,15 @@ struct vfe_device;
 #define VFE980_FD_DIRTY_LSC_MESH	BIT(4)
 #define VFE980_FD_DIRTY_LSC_EN		BIT(5)
 #define VFE980_FD_DIRTY_ABF		BIT(6)
+#define VFE980_FD_DIRTY_WB141		BIT(7)
 #define VFE980_FD_DIRTY_ALL		(VFE980_FD_DIRTY_CC131 | \
 					 VFE980_FD_DIRTY_GLUT_LUT | \
 					 VFE980_FD_DIRTY_GLUT_EN | \
 					 VFE980_FD_DIRTY_CST120 | \
 					 VFE980_FD_DIRTY_LSC_MESH | \
 					 VFE980_FD_DIRTY_LSC_EN | \
-					 VFE980_FD_DIRTY_ABF)
+					 VFE980_FD_DIRTY_ABF | \
+					 VFE980_FD_DIRTY_WB141)
 
 struct vfe980_fd_iq {
 	spinlock_t lock;
@@ -143,6 +148,8 @@ struct vfe980_fd_iq {
 	u8 lsc_bank;
 	u8 abf_bank;
 	u32 abf_strength;
+	u32 lsc_module_cfg;
+	u32 wb141[VFE980_FD_WB141_WORDS];
 	u32 cc131[VFE980_FD_CC131_WORDS];
 	u32 glut[3][VFE980_FD_GLUT_ENTRIES];
 	u32 cst120[VFE980_FD_CST120_WORDS];

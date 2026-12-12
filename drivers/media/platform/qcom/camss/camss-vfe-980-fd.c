@@ -15,6 +15,7 @@
 #define VFE980_CC131_CTX_CFG		0x65f4
 #define VFE980_CC131_MODULE_CFG		0x6460
 #define VFE980_CC131_COEFF_BASE		0x6468
+#define VFE980_WB141_GAIN_BASE		0xe068
 
 #define VFE980_GLUT_DMI_CFG		0x6b08
 #define VFE980_GLUT_DMI_LUT_CFG		0x6b0c
@@ -34,6 +35,7 @@
 #define VFE980_LSC_DMI_BANK_CFG		0xdc58
 #define VFE980_LSC_MOD_BANK_CFG		0xdc5c
 #define VFE980_LSC_MODULE_CFG		0xdc60
+#define VFE980_LSC_MODULE_EN_BASE	0x00000025
 #define VFE980_LSC_MODULE_EN_VAL	0x22003025
 #define VFE980_LSC_RADIAL_ENTRIES	256
 #define VFE980_LSC_CTX_CFG		0xddf4
@@ -185,10 +187,13 @@ void vfe980_fd_iq_init(struct vfe_device *vfe)
 	iq->dirty = 0;
 	iq->glut_enable = true;
 	iq->lsc_enable = false;
+	iq->lsc_module_cfg = VFE980_LSC_MODULE_EN_VAL;
 	iq->glut_bank = 0;
 	iq->lsc_bank = 0;
 	iq->abf_bank = 0;
 	iq->abf_strength = 32;
+	for (ch = 0; ch < VFE980_FD_WB141_WORDS; ch++)
+		iq->wb141[ch] = VFE980_FD_WB141_GAIN_UNITY;
 	memcpy(iq->cc131, vfe980_fd_default_cc131, sizeof(iq->cc131));
 	for (ch = 0; ch < 3; ch++)
 		memcpy(iq->glut[ch], vfe980_fd_default_srgb_lut, sizeof(iq->glut[ch]));
@@ -206,6 +211,18 @@ static void vfe980_fd_write_iq_locked(struct vfe_device *vfe, u32 dirty,
 {
 	struct vfe980_fd_iq *iq = &vfe->fd_iq;
 	unsigned int i, ch;
+
+	if (dirty & VFE980_FD_DIRTY_WB141) {
+		u32 g = clamp_t(u32, iq->wb141[0], 1U, VFE980_FD_WB141_GAIN_MAX);
+		u32 b = clamp_t(u32, iq->swap_rb ? iq->wb141[2] : iq->wb141[1],
+				1U, VFE980_FD_WB141_GAIN_MAX);
+		u32 r = clamp_t(u32, iq->swap_rb ? iq->wb141[1] : iq->wb141[2],
+				1U, VFE980_FD_WB141_GAIN_MAX);
+
+		writel(g, vfe->base + VFE980_WB141_GAIN_BASE + 0);
+		writel(b, vfe->base + VFE980_WB141_GAIN_BASE + 4);
+		writel(r, vfe->base + VFE980_WB141_GAIN_BASE + 8);
+	}
 
 	if (dirty & VFE980_FD_DIRTY_CC131) {
 		if (!ping_pong) {
@@ -308,7 +325,7 @@ static void vfe980_fd_write_iq_locked(struct vfe_device *vfe, u32 dirty,
 	}
 
 	if (dirty & VFE980_FD_DIRTY_LSC_EN)
-		writel(iq->lsc_enable ? VFE980_LSC_MODULE_EN_VAL : 0,
+		writel(iq->lsc_enable ? iq->lsc_module_cfg : 0,
 		       vfe->base + VFE980_LSC_MODULE_CFG);
 
 	if (dirty & VFE980_FD_DIRTY_ABF) {
@@ -356,20 +373,43 @@ static void vfe980_fd_geometry(struct vfe_device *vfe,
 			       unsigned int width, unsigned int height)
 {
 	const u32 source_size = (width_in - 1) << 16 | (height_in - 1);
+	unsigned int scaled_w = width;
+	unsigned int scaled_h = height;
+	unsigned int crop_x = 0;
+	unsigned int crop_y = 0;
+
+	/*
+	 * Keep square pixels (isotropic MNDS downscaling) and center-crop
+	 * excess width or height in CRC13 when sensor and output aspect
+	 * ratios differ.
+	 */
+	if ((u64)width_in * height > (u64)height_in * width) {
+		unsigned int max_w = width_in > 4 ? (width_in - 4) & ~1U : width;
+
+		scaled_w = DIV_ROUND_CLOSEST_ULL((u64)width_in * height, height_in);
+		scaled_w = clamp_t(unsigned int, ALIGN(scaled_w, 2), width, max(width, max_w));
+		crop_x = ((scaled_w - width) / 2) & ~1U;
+	} else if ((u64)width_in * height < (u64)height_in * width) {
+		unsigned int max_h = height_in & ~1U;
+
+		scaled_h = DIV_ROUND_CLOSEST_ULL((u64)height_in * width, width_in);
+		scaled_h = clamp_t(unsigned int, ALIGN(scaled_h, 2), height, max(height, max_h));
+		crop_y = ((scaled_h - height) / 2) & ~1U;
+	}
 
 	/* MNDS supplies two extra samples on each side to the CRC. */
 	writel(source_size, vfe->base + 0x6f68);
-	writel(vfe980_fd_phase(width_in, width + 4), vfe->base + 0x6f6c);
-	writel(vfe980_fd_phase(height_in, height), vfe->base + 0x6f74);
+	writel(vfe980_fd_phase(width_in, scaled_w + 4), vfe->base + 0x6f6c);
+	writel(vfe980_fd_phase(height_in, scaled_h), vfe->base + 0x6f74);
 	writel(source_size, vfe->base + 0x7168);
-	writel(vfe980_fd_phase(width_in, width / 2 + 2), vfe->base + 0x716c);
-	writel(vfe980_fd_phase(height_in, height / 2), vfe->base + 0x7174);
+	writel(vfe980_fd_phase(width_in, scaled_w / 2 + 2), vfe->base + 0x716c);
+	writel(vfe980_fd_phase(height_in, scaled_h / 2), vfe->base + 0x7174);
 
-	/* Inclusive CRC end coordinates, with one crop pixel per side for C. */
-	writel(height - 1, vfe->base + 0x7368);
-	writel(2U << 16 | (width + 1), vfe->base + 0x736c);
-	writel(height / 2 - 1, vfe->base + 0x7568);
-	writel(1U << 16 | (width / 2), vfe->base + 0x756c);
+	/* Inclusive CRC coordinates, center-cropped with 2-px Y / 1-px C margin. */
+	writel((crop_y << 16) | (crop_y + height - 1), vfe->base + 0x7368);
+	writel(((crop_x + 2U) << 16) | (crop_x + width + 1), vfe->base + 0x736c);
+	writel(((crop_y / 2) << 16) | (crop_y / 2 + height / 2 - 1), vfe->base + 0x7568);
+	writel(((crop_x / 2 + 1U) << 16) | (crop_x / 2 + width / 2), vfe->base + 0x756c);
 }
 
 void vfe980_program_fd(struct vfe_device *vfe, u32 sink_code,
@@ -420,8 +460,59 @@ void vfe980_program_fd(struct vfe_device *vfe, u32 sink_code,
 			0x0, 0x0, 0x15133, 0x10001f93, 0x19120000,
 			0x2030c, 0x101010, 0x3fff, 0xc00,
 		};
-		u32 blk_w = ALIGN(DIV_ROUND_UP(in_width / 2, VFE980_FD_LSC_MESH_W - 1), 4);
-		u32 blk_h = ALIGN(DIV_ROUND_UP(in_height / 2, VFE980_FD_LSC_MESH_H - 1), 4);
+		u32 grid_w = VFE980_FD_LSC_MESH_W - 1;
+		u32 grid_h = VFE980_FD_LSC_MESH_H - 1;
+		u32 half_w = in_width >> 1;
+		u32 half_h = in_height >> 1;
+		u32 level, sub_w = 9, sub_h = 9, blk_w = 18, blk_h = 9;
+		u32 pad_w = 0, pad_h = 0, x_off = 0, y_off = 0;
+		u32 sub_w_reg, sub_h_reg, blk_w_reg, blk_h_reg;
+		u32 inv_sub_w, inv_sub_h, init_sub_x, init_sub_y;
+		u32 init_blk_x, init_blk_y, init_sg_x, init_sg_y;
+		u32 init_px_x, init_px_y, init_interp_y;
+
+		for (level = 3; ; level--) {
+			u32 subgrid = 1U << level;
+
+			sub_w = DIV_ROUND_UP(DIV_ROUND_UP(half_w, grid_w), subgrid);
+			blk_w = sub_w << level;
+			pad_w = blk_w * grid_w - half_w;
+			sub_h = DIV_ROUND_UP(DIV_ROUND_UP(half_h, grid_h), subgrid);
+			blk_h = sub_h << level;
+			pad_h = blk_h * grid_h - half_h;
+			x_off = (pad_w + 1) >> 1;
+
+			if (blk_w >= 18 && blk_h >= 9 &&
+			    sub_w >= 9 && sub_h >= 9 &&
+			    pad_w < blk_w && pad_h < blk_h &&
+			    blk_w - x_off >= 18 &&
+			    sub_w - (x_off % sub_w) >= 9)
+				break;
+			if (level == 0)
+				break;
+		}
+		y_off = (pad_h + 1) >> 1;
+		sub_w_reg = clamp_t(u32, sub_w - 1, 8U, 2047U);
+		sub_h_reg = clamp_t(u32, sub_h - 1, 8U, 1023U);
+		blk_w_reg = clamp_t(u32, blk_w - 1, 17U, 2047U);
+		blk_h_reg = clamp_t(u32, blk_h - 1, 8U, 1023U);
+		inv_sub_w = (1U << 20) / (sub_w_reg + 1);
+		inv_sub_h = (1U << 20) / (sub_h_reg + 1);
+		init_sub_x = x_off / (sub_w_reg + 1);
+		init_sub_y = y_off / (sub_h_reg + 1);
+		init_blk_x = min_t(u32, init_sub_x >> level, 15U);
+		init_blk_y = min_t(u32, init_sub_y >> level, 15U);
+		init_sg_x = min_t(u32, init_sub_x & ((1U << level) - 1), 7U);
+		init_sg_y = min_t(u32, init_sub_y & ((1U << level) - 1), 7U);
+		init_px_x = x_off % (sub_w_reg + 1);
+		init_px_y = y_off % (sub_h_reg + 1);
+		init_interp_y = init_px_y ? min_t(u32, init_px_y * inv_sub_h, 0xfffffU) : 0U;
+		vfe->fd_iq.lsc_module_cfg = VFE980_LSC_MODULE_EN_BASE |
+					    (level << 12) |
+					    (init_blk_x << 16) |
+					    (init_blk_y << 20) |
+					    (init_sg_x << 24) |
+					    (init_sg_y << 28);
 
 		/* Bayer front-end (0xd000/0xd400/0xd800); clears IPP violation. */
 		writel(0, vfe->base + 0xd058);
@@ -431,7 +522,8 @@ void vfe980_program_fd(struct vfe_device *vfe, u32 sink_code,
 		writel(0, vfe->base + 0xd5f4);
 		writel(1, vfe->base + 0xd458);
 		writel(1, vfe->base + 0xd45c);
-		writel(0x10301, vfe->base + 0xd460);
+		/* Bypass hardcoded 0xd400 BPC/PDPC; keep 0xd48c geometry for ipp=0. */
+		writel(0, vfe->base + 0xd460);
 		writel(0x100, vfe->base + 0xd468);
 		writel(0x6020, vfe->base + 0xd470);
 		for (i = 0; i < ARRAY_SIZE(d478_base); i++)
@@ -459,7 +551,15 @@ void vfe980_program_fd(struct vfe_device *vfe, u32 sink_code,
 			u32 val = lsc_dc68[i];
 
 			if (i == 1)
-				val = (blk_h << 16) | blk_w;
+				val = (blk_h_reg << 16) | blk_w_reg;
+			else if (i == 2)
+				val = ((inv_sub_w & 0x1ffffU) << 12) | sub_w_reg;
+			else if (i == 3)
+				val = ((inv_sub_h & 0x1ffffU) << 12) | sub_h_reg;
+			else if (i == 4)
+				val = (init_px_y << 16) | init_px_x;
+			else if (i == 6)
+				val = init_interp_y;
 			else if (i == 9)
 				val = (in_width - 1) << 16;
 			else if (i == 10)
@@ -524,6 +624,7 @@ bool vfe980_fd_apply_pending_iq(struct vfe_device *vfe)
 #define V4L2_CID_QCOM_IFE980_LSC502_MESH	(V4L2_CID_USER_BASE + 0x1004)
 #define V4L2_CID_QCOM_IFE980_AE_BG_STATS	(V4L2_CID_USER_BASE + 0x1005)
 #define V4L2_CID_QCOM_IFE980_ABF451_STRENGTH	(V4L2_CID_USER_BASE + 0x1006)
+#define V4L2_CID_QCOM_IFE980_WB141		(V4L2_CID_USER_BASE + 0x1007)
 
 static int vfe980_fd_s_ctrl(struct v4l2_ctrl *ctrl)
 {
@@ -570,6 +671,10 @@ static int vfe980_fd_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_QCOM_IFE980_ABF451_STRENGTH:
 		iq->abf_strength = ctrl->val;
 		iq->dirty |= VFE980_FD_DIRTY_ABF;
+		break;
+	case V4L2_CID_QCOM_IFE980_WB141:
+		memcpy(iq->wb141, ctrl->p_new.p_u32, sizeof(iq->wb141));
+		iq->dirty |= VFE980_FD_DIRTY_WB141;
 		break;
 	default:
 		spin_unlock_irqrestore(&iq->lock, flags);
@@ -663,6 +768,18 @@ static const struct v4l2_ctrl_config vfe980_fd_lsc502_mesh_ctrl = {
 	.dims = { VFE980_FD_LSC_CHANNELS, VFE980_FD_LSC_MESH_NODES },
 };
 
+static const struct v4l2_ctrl_config vfe980_fd_wb141_ctrl = {
+	.ops = &vfe980_fd_ctrl_ops,
+	.id = V4L2_CID_QCOM_IFE980_WB141,
+	.name = "IFE980 WB141 Gains",
+	.type = V4L2_CTRL_TYPE_U32,
+	.min = 1,
+	.max = VFE980_FD_WB141_GAIN_MAX,
+	.step = 1,
+	.def = VFE980_FD_WB141_GAIN_UNITY,
+	.dims = { VFE980_FD_WB141_WORDS },
+};
+
 static const struct v4l2_ctrl_config vfe980_fd_abf451_strength_ctrl = {
 	.ops = &vfe980_fd_ctrl_ops,
 	.id = V4L2_CID_QCOM_IFE980_ABF451_STRENGTH,
@@ -692,7 +809,7 @@ int vfe980_fd_init_ctrls(struct vfe_line *line)
 	struct v4l2_ctrl *cc131_ctrl, *glut_ctrl, *lsc_ctrl;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(&line->ctrls, 9);
+	ret = v4l2_ctrl_handler_init(&line->ctrls, 10);
 	if (ret)
 		return ret;
 
@@ -707,6 +824,7 @@ int vfe980_fd_init_ctrls(struct vfe_line *line)
 	lsc_ctrl = v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_lsc502_mesh_ctrl, NULL);
 	v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_ae_bg_stats_ctrl, NULL);
 	v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_abf451_strength_ctrl, NULL);
+	v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_wb141_ctrl, NULL);
 
 	if (line->ctrls.error) {
 		ret = line->ctrls.error;

@@ -500,9 +500,9 @@ static void jpeg_upload_dmi_table(struct jenc_context *ectx)
 	jpeg_io_write(ectx->jenc, JPEG_V420_REG_DMI_ADDR, addr);
 	jpeg_io_write(ectx->jenc, JPEG_V420_REG_DMI_CFG, pcfg);
 
-	/* DMI Luma upload - values are stored in zigzag order in hdr_cache */
+	/* DMI Luma upload - HW expects natural raster order; hdr_cache is zigzag */
 	for (i = 0; i < ARRAY_SIZE(t81k1_dct_luma_table); i++) {
-		reg_val = div_u64(U16_MAX + 1U, luma_qt[i]);
+		reg_val = div_u64(U16_MAX + 1U, luma_qt[t81a6_dct_zig_zag_table[i]]);
 		reg_val = clamp_t(u32, reg_val, 0, U16_MAX);
 		jpeg_io_write(ectx->jenc, JPEG_V420_REG_DMI_DATA, reg_val);
 	}
@@ -512,7 +512,7 @@ static void jpeg_upload_dmi_table(struct jenc_context *ectx)
 		const u8 *chroma_qt = &ectx->hdr_cache.data[ectx->hdr_cache.dqt_chroma_offs + 1];
 
 		for (i = 0; i < ARRAY_SIZE(t81k2_dct_chroma_table); i++) {
-			reg_val = div_u64(U16_MAX + 1U, chroma_qt[i]);
+			reg_val = div_u64(U16_MAX + 1U, chroma_qt[t81a6_dct_zig_zag_table[i]]);
 			reg_val = clamp_t(u32, reg_val, 0, U16_MAX);
 			jpeg_io_write(ectx->jenc, JPEG_V420_REG_DMI_DATA, reg_val);
 		}
