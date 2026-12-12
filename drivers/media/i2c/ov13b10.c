@@ -14,7 +14,7 @@
 #include <media/v4l2-device.h>
 #include <media/v4l2-fwnode.h>
 
-static bool tb378fc_bggr;
+static bool tb378fc_bggr = true;
 module_param(tb378fc_bggr, bool, 0444);
 MODULE_PARM_DESC(tb378fc_bggr, "Use the TB378FC 4208x3120 BGGR mode for IFE980 FD");
 
