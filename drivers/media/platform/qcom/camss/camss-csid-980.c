@@ -136,13 +136,13 @@
 #define CSID_IPP0_TOP_IRQ		BIT(8)
 #define CSID_IPP0_SOF			BIT(4)
 #define CSID_IPP0_EOF			BIT(3)
-#define CSID_IPP0_RUP_AUP		BIT(0)
+#define CSID_IPP0_RUP_AUP		(BIT(0) | BIT(16))
 #define CSID_FD_BUF_DONE		BIT(3)
 
 static u32 csid_full_update_mask(struct csid_device *csid, int port_id)
 {
 	if (csid->ipp_linked && port_id == VFE_LINE_PIX)
-		return CSID_IPP0_RUP_AUP;
+		return CSID_IPP0_RUP_AUP | CSID_RUP_AUP_RDI(0);
 	return CSID_RUP_AUP_RDI(port_id);
 }
 
@@ -332,11 +332,16 @@ static void csid_configure_ipp0(struct csid_device *csid, bool enable)
 	u32 cfg;
 
 	writel(0, csid->base + CSID_IPP0_CTRL);
+	writel(0, csid->base + 0xc04);
 
 	if (!enable) {
 		writel(0, csid->base + CSID_IPP0_IRQ_MASK);
 		writel(0, csid->base + CSID_BUF_DONE_IRQ_MASK);
 		writel(0, csid->base + CSID_IPP0_CFG0);
+		writel(0, csid->base + 0x28);
+		writel(0, csid->base + 0xc00);
+		writel(0, csid->base + 0xe04);
+		writel(0, csid->base + 0xe00);
 		return;
 	}
 
@@ -361,11 +366,39 @@ static void csid_configure_ipp0(struct csid_device *csid, bool enable)
 	writel(IRQ_CMD_CLEAR, csid->base + CSID_IRQ_CMD);
 	writel(cfg | RDI_CFG0_EN, csid->base + CSID_IPP0_CFG0);
 
-	/* Commit both startup addresses already queued by the VFE. */
-	__csid_aup_update(csid, VFE_LINE_PIX);
-	__csid_rup_update(csid, VFE_LINE_PIX);
-	__csid_aup_update(csid, VFE_LINE_PIX);
+	/* Enable PPP (feeds IFE980 TFEHAF10 CAF) slaved to RDI0 via SHDR cfg. */
+	writel(cfg, csid->base + 0xc00);
+	writel(0, csid->base + 0xc18);
+	writel(0, csid->base + 0xc38);
+	writel(0, csid->base + 0xc40);
+	writel(0, csid->base + 0xc44);
+	writel(0, csid->base + 0xc80);
+	writel(0, csid->base + 0xc84);
+	writel(1, csid->base + 0xc88);
+	writel(0, csid->base + 0xc8c);
+	writel(0, csid->base + 0x690);
+	writel(0, csid->base + 0xc90);
+	writel(0, csid->base + 0xcc8);
+	writel(cfg | RDI_CFG0_EN, csid->base + 0xc00);
+
+	writel(cfg, csid->base + 0xe00);
+	writel(0, csid->base + 0xe10);
+	writel(0, csid->base + 0xe48);
+	writel(0, csid->base + 0xe4c);
+	writel(1, csid->base + 0xe50);
+	writel(0, csid->base + 0xe54);
+	writel(cfg | RDI_CFG0_EN, csid->base + 0xe00);
+	writel(0x10011, csid->base + 0x28);
+
+	/* Commit startup RUP + AUP together for IPP0, PPP, and RDI0. */
+	csid->rup_update |= CSID_IPP0_RUP_AUP | CSID_RUP_AUP_RDI(0);
+	csid->aup_update |= CSID_IPP0_RUP_AUP | CSID_RUP_AUP_RDI(0);
+	writel(csid->rup_update, csid->base + CSID_RUP_CMD);
+	writel(csid->aup_update, csid->base + CSID_AUP_CMD);
+	writel(RUP_SET, csid->base + CSID_RUP_AUP_CMD);
 	writel(RDI_CTRL_START_CMD, csid->base + CSID_IPP0_CTRL);
+	writel(RDI_CTRL_START_CMD, csid->base + 0xc04);
+	writel(RDI_CTRL_START_CMD, csid->base + 0xe04);
 }
 
 static void csid_configure_stream(struct csid_device *csid, u8 enable)
@@ -404,10 +437,19 @@ static int csid_configure_testgen_pattern(struct csid_device *csid, s32 val)
 static void csid_subdev_reg_update(struct csid_device *csid, int port_id,
 				   bool clear)
 {
-	if (clear)
+	if (clear) {
 		__csid_aup_rup_clear(csid, port_id);
-	else
+	} else if (csid_is_lite(csid)) {
 		__csid_aup_update(csid, port_id);
+	} else {
+		u32 mask = csid_full_update_mask(csid, port_id);
+
+		csid->rup_update |= mask;
+		csid->aup_update |= mask;
+		writel(csid->rup_update, csid->base + CSID_RUP_CMD);
+		writel(csid->aup_update, csid->base + CSID_AUP_CMD);
+		writel(RUP_SET, csid->base + CSID_RUP_AUP_CMD);
+	}
 }
 
 /**
