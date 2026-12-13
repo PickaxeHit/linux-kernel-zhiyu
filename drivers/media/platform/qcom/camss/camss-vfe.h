@@ -120,6 +120,13 @@ struct vfe_device;
 #define VFE980_FD_AE_BG_CELL_WORDS 20
 #define VFE980_FD_AE_BG_WORDS (VFE980_FD_AE_BG_CELLS * VFE980_FD_AE_BG_CELL_WORDS)
 #define VFE980_FD_AE_BG_BUF_SIZE (VFE980_FD_AE_BG_WORDS * sizeof(u32))
+#define VFE980_FD_CAF_GRID_W 4
+#define VFE980_FD_CAF_GRID_H 3
+#define VFE980_FD_CAF_CELLS (VFE980_FD_CAF_GRID_W * VFE980_FD_CAF_GRID_H)
+#define VFE980_FD_CAF_CELL_WORDS 24
+#define VFE980_FD_CAF_WORDS (VFE980_FD_CAF_CELLS * VFE980_FD_CAF_CELL_WORDS)
+#define VFE980_FD_CAF_BUF_SIZE (VFE980_FD_CAF_WORDS * sizeof(u32))
+#define VFE980_FD_CAF_DMA_SIZE		0x12000
 
 #define VFE980_FD_DIRTY_CC131		BIT(0)
 #define VFE980_FD_DIRTY_GLUT_LUT	BIT(1)
@@ -157,6 +164,9 @@ struct vfe980_fd_iq {
 	u32 *ae_bg_cpu;
 	dma_addr_t ae_bg_dma;
 	u32 *ae_bg_snapshot;
+	u32 *caf_cpu;
+	dma_addr_t caf_dma;
+	u32 *caf_snapshot;
 };
 
 struct vfe_hw_ops {

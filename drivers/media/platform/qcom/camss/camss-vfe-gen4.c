@@ -100,6 +100,7 @@
 #define VFE980_FD_Y 7
 #define VFE980_FD_C 8
 #define VFE980_FD_AE_BG 10
+#define VFE980_FD_CAF 22
 #define VFE980_NV12_PACKER 3
 #define VFE980_PLAIN64_PACKER 10
 
@@ -159,6 +160,29 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 			writel(WM_CFG_EN | WM_CFG_MODE,
 			       vfe->base + VFE_BUS_WM_CFG(VFE980_FD_AE_BG));
 		}
+		if (vfe->fd_iq.caf_cpu) {
+			writel(0, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_CAF));
+			writel(VFE980_FD_CAF_DMA_SIZE >> 8,
+			       vfe->base + VFE_BUS_WM_FRAME_INCR(VFE980_FD_CAF));
+			writel(VFE980_FD_CAF_DMA_SIZE,
+			       vfe->base + VFE_BUS_WM_IMAGE_CFG_0(VFE980_FD_CAF));
+			writel(0, vfe->base + VFE_BUS_WM_IMAGE_CFG_1(VFE980_FD_CAF));
+			writel(VFE980_FD_CAF_DMA_SIZE,
+			       vfe->base + VFE_BUS_WM_IMAGE_CFG_2(VFE980_FD_CAF));
+			writel(BIT(0), vfe->base + VFE_BUS_WM_CTXT_CFG(VFE980_FD_CAF));
+			writel(VFE980_PLAIN64_PACKER,
+			       vfe->base + VFE_BUS_WM_PACKER_CFG(VFE980_FD_CAF));
+			writel(0, vfe->base + VFE_BUS_WM_ADDR_CFG(VFE980_FD_CAF));
+			writel(0, vfe->base + VFE_BUS_WM_FRAMEDROP_PERIOD(VFE980_FD_CAF));
+			writel(1, vfe->base + VFE_BUS_WM_FRAMEDROP_PATTERN(VFE980_FD_CAF));
+			writel(0, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(VFE980_FD_CAF));
+			writel(1, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(VFE980_FD_CAF));
+			writel(0, vfe->base + VFE_BUS_WM_MMU_PREFETCH_CFG(VFE980_FD_CAF));
+			writel(vfe->fd_iq.caf_dma >> 8,
+			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE980_FD_CAF));
+			writel(WM_CFG_EN | WM_CFG_MODE,
+			       vfe->base + VFE_BUS_WM_CFG(VFE980_FD_CAF));
+		}
 		dev_info(vfe->camss->dev, "IFE980 FD configured write-master geometry\n");
 		writel(U32_MAX, vfe->base + 0x84);
 		writel(BIT(0), vfe->base + 0x7c);
@@ -206,6 +230,7 @@ static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
 		writel(0, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_Y));
 		writel(0, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_C));
 		writel(0, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_AE_BG));
+		writel(0, vfe->base + VFE_BUS_WM_CFG(VFE980_FD_CAF));
 		return;
 	}
 
@@ -227,6 +252,9 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 		if (vfe->fd_iq.ae_bg_cpu)
 			writel(vfe->fd_iq.ae_bg_dma >> 8,
 			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE980_FD_AE_BG));
+		if (vfe->fd_iq.caf_cpu)
+			writel(vfe->fd_iq.caf_dma >> 8,
+			       vfe->base + VFE_BUS_WM_IMAGE_ADDR(VFE980_FD_CAF));
 		return;
 	}
 
@@ -402,9 +430,40 @@ static int vfe_gen4_enable(struct vfe_line *line)
 		return -ENOMEM;
 	}
 
+	if (!vfe->fd_iq.caf_snapshot) {
+		vfe->fd_iq.caf_snapshot = devm_kzalloc(vfe->camss->dev,
+						       VFE980_FD_CAF_BUF_SIZE,
+						       GFP_KERNEL);
+		if (!vfe->fd_iq.caf_snapshot) {
+			dma_free_coherent(vfe->camss->dev, VFE980_FD_AE_BG_BUF_SIZE,
+					  vfe->fd_iq.ae_bg_cpu, vfe->fd_iq.ae_bg_dma);
+			vfe->fd_iq.ae_bg_cpu = NULL;
+			vfe->fd_iq.ae_bg_dma = 0;
+			vfe_fd_disable_clocks(vfe);
+			return -ENOMEM;
+		}
+	}
+
+	vfe->fd_iq.caf_cpu = dma_alloc_coherent(vfe->camss->dev,
+						VFE980_FD_CAF_DMA_SIZE,
+						&vfe->fd_iq.caf_dma,
+						GFP_KERNEL);
+	if (!vfe->fd_iq.caf_cpu) {
+		dma_free_coherent(vfe->camss->dev, VFE980_FD_AE_BG_BUF_SIZE,
+				  vfe->fd_iq.ae_bg_cpu, vfe->fd_iq.ae_bg_dma);
+		vfe->fd_iq.ae_bg_cpu = NULL;
+		vfe->fd_iq.ae_bg_dma = 0;
+		vfe_fd_disable_clocks(vfe);
+		return -ENOMEM;
+	}
+
 	dev_info(vfe->camss->dev, "IFE980 FD enabled Bayer clocks\n");
 	ret = vfe_enable_v2(line);
 	if (ret) {
+		dma_free_coherent(vfe->camss->dev, VFE980_FD_CAF_DMA_SIZE,
+				  vfe->fd_iq.caf_cpu, vfe->fd_iq.caf_dma);
+		vfe->fd_iq.caf_cpu = NULL;
+		vfe->fd_iq.caf_dma = 0;
 		dma_free_coherent(vfe->camss->dev, VFE980_FD_AE_BG_BUF_SIZE,
 				  vfe->fd_iq.ae_bg_cpu, vfe->fd_iq.ae_bg_dma);
 		vfe->fd_iq.ae_bg_cpu = NULL;
@@ -427,13 +486,12 @@ static int vfe_gen4_disable(struct vfe_line *line)
 			 readl(vfe->base + 0x828),
 			 readl(vfe->base + 0x864), readl(vfe->base + 0x868),
 			 readl(vfe->base + 0x870));
-
 	ret = vfe_disable(line);
 
 	if (vfe_is_fd(vfe, line->id)) {
 		unsigned long flags;
-		u32 *ae_cpu;
-		dma_addr_t ae_dma;
+		u32 *ae_cpu, *caf_cpu;
+		dma_addr_t ae_dma, caf_dma;
 
 		spin_lock_irqsave(&vfe->fd_iq.lock, flags);
 		ae_cpu = vfe->fd_iq.ae_bg_cpu;
@@ -443,11 +501,21 @@ static int vfe_gen4_disable(struct vfe_line *line)
 			       VFE980_FD_AE_BG_BUF_SIZE);
 		vfe->fd_iq.ae_bg_cpu = NULL;
 		vfe->fd_iq.ae_bg_dma = 0;
+		caf_cpu = vfe->fd_iq.caf_cpu;
+		caf_dma = vfe->fd_iq.caf_dma;
+		if (caf_cpu && vfe->fd_iq.caf_snapshot)
+			memcpy(vfe->fd_iq.caf_snapshot, caf_cpu,
+			       VFE980_FD_CAF_BUF_SIZE);
+		vfe->fd_iq.caf_cpu = NULL;
+		vfe->fd_iq.caf_dma = 0;
 		spin_unlock_irqrestore(&vfe->fd_iq.lock, flags);
 
 		if (ae_cpu)
 			dma_free_coherent(vfe->camss->dev, VFE980_FD_AE_BG_BUF_SIZE,
 					  ae_cpu, ae_dma);
+		if (caf_cpu)
+			dma_free_coherent(vfe->camss->dev, VFE980_FD_CAF_DMA_SIZE,
+					  caf_cpu, caf_dma);
 		vfe_fd_disable_clocks(vfe);
 	}
 

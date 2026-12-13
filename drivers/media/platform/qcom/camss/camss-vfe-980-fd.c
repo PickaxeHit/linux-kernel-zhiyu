@@ -51,6 +51,10 @@
 
 #define VFE980_AE_BG_BASE		0x5260
 #define VFE980_AE_BG_CTX_CFG		0x53f4
+#define VFE980_HAF_DMI_CFG		0x9308
+#define VFE980_HAF_DMI_LUT_CFG		0x930c
+#define VFE980_HAF_DMI_DATA		0x9310
+#define VFE980_HAF_DMI_BANK_CFG		0x9358
 
 struct vfe980_register {
 	u16 offset;
@@ -63,7 +67,8 @@ struct vfe980_register {
  */
 static const struct vfe980_register vfe980_fd_profile[] = {
 	/* Common input and FD throttles. */
-	{ 0x0024, 0 }, { 0x0048, 0 }, { 0x004c, 0 },
+	{ 0x0024, 0 }, { 0x0028, 0 }, { 0x002c, 0 },
+	{ 0x0048, 0 }, { 0x004c, 0 },
 	/* Disable the separate comp/decomp bypass branch for FD-only capture. */
 	{ 0x8ef4, 0 }, { 0x8d60, 0 },
 
@@ -412,6 +417,106 @@ static void vfe980_fd_geometry(struct vfe_device *vfe,
 	writel(((crop_x / 2 + 1U) << 16) | (crop_x / 2 + width / 2), vfe->base + 0x756c);
 }
 
+static void vfe980_program_caf(struct vfe_device *vfe,
+			       unsigned int in_width, unsigned int in_height)
+{
+	static const struct {
+		u16 base;
+		u8 count;
+	} caf_zero_ranges[] = {
+		{ 0x9534, 9 }, { 0x9558, 9 }, { 0x957c, 5 }, { 0x9590, 2 },
+		{ 0x9598, 2 }, { 0x9600, 14 }, { 0x9638, 6 }, { 0x9650, 4 },
+		{ 0x9660, 3 }, { 0x966c, 2 }, { 0x9674, 3 }, { 0x9680, 8 },
+		{ 0x9700, 5 }, { 0x9714, 13 }, { 0x9748, 1 }, { 0x974c, 2 },
+	};
+	static const struct vfe980_register caf_defaults[] = {
+		{ 0x9544, 0x00000fb9 }, { 0x9548, 0x1f5ff047 }, { 0x954c, 0x0fb9df72 },
+		{ 0x9550, 0xf0470000 }, { 0x9554, 0xdf721f5f }, { 0x9568, 0x00000fb9 },
+		{ 0x956c, 0x5222f047 }, { 0x9570, 0x0fb9df72 }, { 0x9574, 0xf0470000 },
+		{ 0x9578, 0xdf725222 }, { 0x957c, 0x00000fb9 }, { 0x9580, 0x1f5ff047 },
+		{ 0x9584, 0x0fb9df72 }, { 0x9588, 0xf0470000 }, { 0x958c, 0xdf725222 },
+		{ 0x9590, 0x00000111 }, { 0x9620, 0x00000010 }, { 0x9624, 0x00000010 },
+		{ 0x9628, 0x00000010 }, { 0x962c, 0x00000010 }, { 0x9630, 0x00000010 },
+		{ 0x9634, 0x00000010 }, { 0x963c, 0x00000100 }, { 0x9644, 0x00000100 },
+		{ 0x964c, 0x00000100 }, { 0x9650, 0x00040006 }, { 0x9654, 0x00000007 },
+		{ 0x9658, 0x00020006 }, { 0x965c, 0x00000700 }, { 0x966c, 0x04f80b47 },
+		{ 0x9670, 0x03cc0833 }, { 0x9674, 0x00000009 }, { 0x9678, 0x00000006 },
+		{ 0x9680, 0x00000007 }, { 0x9704, 0x000000ff }, { 0x970c, 0x00000080 },
+		{ 0x9714, 0x00000007 }, { 0x9718, 0x000000ff }, { 0x9720, 0x00000080 },
+		{ 0x9748, 0x00000022 }, { 0x974c, 0x00000011 }, { 0x9750, 0x00000005 },
+	};
+	u32 crop_x0 = ALIGN_DOWN(in_width / 8U, 16U);
+	u32 crop_x1 = ALIGN_DOWN(in_width * 7U / 8U, 16U) - 1U;
+	u32 crop_y0 = ALIGN_DOWN(in_height / 8U, 16U);
+	u32 crop_y1 = ALIGN_DOWN(in_height * 7U / 8U, 16U) - 1U;
+	u32 crop_w = crop_x1 - crop_x0 + 1U;
+	u32 crop_h = crop_y1 - crop_y0 + 1U;
+	u32 h_start = 6U;
+	u32 v_start = 6U;
+	u32 cell_w_dmi = max_t(u32, (crop_w / 16U - h_start * 2U) / VFE980_FD_CAF_GRID_W, 12U);
+	u32 cell_h_dmi = max_t(u32, (crop_h / 16U - v_start * 2U) / VFE980_FD_CAF_GRID_H, 8U);
+	unsigned int i, j, bank;
+
+	for (i = 0; i < ARRAY_SIZE(caf_zero_ranges); i++)
+		for (j = 0; j < caf_zero_ranges[i].count; j++)
+			writel(0, vfe->base + caf_zero_ranges[i].base + j * 4);
+
+	for (i = 0; i < ARRAY_SIZE(caf_defaults); i++)
+		writel(caf_defaults[i].value, vfe->base + caf_defaults[i].offset);
+
+	writel(((VFE980_FD_CAF_GRID_W - 1U) << 16) | (h_start & 0x3fffU),
+	       vfe->base + 0x9650);
+	writel(((VFE980_FD_CAF_GRID_H - 1U) << 16) | (v_start & 0x3fffU),
+	       vfe->base + 0x9658);
+	writel((crop_x0 << 16) | (crop_x1 & 0x7fffU), vfe->base + 0x966c);
+	writel((crop_y0 << 16) | (crop_y1 & 0x3fffU), vfe->base + 0x9670);
+
+	writel(0, vfe->base + 0x9754);
+	writel(0, vfe->base + 0x9758);
+	writel(0, vfe->base + 0x975c);
+	writel(0, vfe->base + 0x9760);
+
+	/* Program CAF gamma (selectors 8, 9) and H/V grid ROI (10, 11) in both banks. */
+	for (bank = 0; bank < 2; bank++) {
+		writel(bank, vfe->base + VFE980_HAF_DMI_BANK_CFG);
+		writel(bank, vfe->base + 0x935c);
+
+		for (j = 8; j <= 9; j++) {
+			writel(j, vfe->base + VFE980_HAF_DMI_LUT_CFG);
+			writel(0, vfe->base + VFE980_HAF_DMI_CFG);
+			for (i = 0; i < 32; i++) {
+				u32 base_val = i * 512U;
+				u32 slope = (i == 31) ? 511U : 512U;
+				writel((slope << 14) | base_val,
+				       vfe->base + VFE980_HAF_DMI_DATA);
+			}
+		}
+
+		writel(10, vfe->base + VFE980_HAF_DMI_LUT_CFG);
+		writel(0, vfe->base + VFE980_HAF_DMI_CFG);
+		for (i = 0; i < 48; i++)
+			writel(i < VFE980_FD_CAF_GRID_W ? cell_w_dmi : 0,
+			       vfe->base + VFE980_HAF_DMI_DATA);
+
+		writel(11, vfe->base + VFE980_HAF_DMI_LUT_CFG);
+		writel(0, vfe->base + VFE980_HAF_DMI_CFG);
+		for (i = 0; i < 48; i++)
+			writel(i < VFE980_FD_CAF_GRID_H ? cell_h_dmi : 0,
+			       vfe->base + VFE980_HAF_DMI_DATA);
+	}
+	writel(0, vfe->base + VFE980_HAF_DMI_LUT_CFG);
+
+	/* HAF10 top enables for CAF-only operation (all CAF filters, PDAF off). */
+	writel(1, vfe->base + 0x9358);
+	writel(1, vfe->base + 0x935c);
+	writel(1, vfe->base + 0x9360);
+	writel(0, vfe->base + 0x9368);
+	writel(0, vfe->base + 0x936c);
+	writel(0x0001fae6, vfe->base + 0x9370);
+	writel(3, vfe->base + 0x9764);
+}
+
+
 void vfe980_program_fd(struct vfe_device *vfe, u32 sink_code,
 		       unsigned int in_width, unsigned int in_height,
 		       unsigned int out_width, unsigned int out_height)
@@ -592,6 +697,8 @@ void vfe980_program_fd(struct vfe_device *vfe, u32 sink_code,
 			writel(ae_bg[i], vfe->base + VFE980_AE_BG_BASE + i * 4);
 	}
 
+	vfe980_program_caf(vfe, in_width, in_height);
+
 	vfe980_fd_geometry(vfe, in_width, in_height, out_width, out_height);
 
 	spin_lock_irqsave(&vfe->fd_iq.lock, flags);
@@ -625,6 +732,7 @@ bool vfe980_fd_apply_pending_iq(struct vfe_device *vfe)
 #define V4L2_CID_QCOM_IFE980_AE_BG_STATS	(V4L2_CID_USER_BASE + 0x1005)
 #define V4L2_CID_QCOM_IFE980_ABF451_STRENGTH	(V4L2_CID_USER_BASE + 0x1006)
 #define V4L2_CID_QCOM_IFE980_WB141		(V4L2_CID_USER_BASE + 0x1007)
+#define V4L2_CID_QCOM_IFE980_CAF_STATS		(V4L2_CID_USER_BASE + 0x1008)
 
 static int vfe980_fd_s_ctrl(struct v4l2_ctrl *ctrl)
 {
@@ -692,16 +800,28 @@ static int vfe980_fd_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 	struct vfe980_fd_iq *iq = &vfe->fd_iq;
 	unsigned long flags;
 
-	if (ctrl->id != V4L2_CID_QCOM_IFE980_AE_BG_STATS)
-		return -EINVAL;
-
 	spin_lock_irqsave(&iq->lock, flags);
-	if (iq->ae_bg_cpu)
-		memcpy(ctrl->p_new.p_u32, iq->ae_bg_cpu, VFE980_FD_AE_BG_BUF_SIZE);
-	else if (iq->ae_bg_snapshot)
-		memcpy(ctrl->p_new.p_u32, iq->ae_bg_snapshot, VFE980_FD_AE_BG_BUF_SIZE);
-	else
-		memset(ctrl->p_new.p_u32, 0, VFE980_FD_AE_BG_BUF_SIZE);
+	switch (ctrl->id) {
+	case V4L2_CID_QCOM_IFE980_AE_BG_STATS:
+		if (iq->ae_bg_cpu)
+			memcpy(ctrl->p_new.p_u32, iq->ae_bg_cpu, VFE980_FD_AE_BG_BUF_SIZE);
+		else if (iq->ae_bg_snapshot)
+			memcpy(ctrl->p_new.p_u32, iq->ae_bg_snapshot, VFE980_FD_AE_BG_BUF_SIZE);
+		else
+			memset(ctrl->p_new.p_u32, 0, VFE980_FD_AE_BG_BUF_SIZE);
+		break;
+	case V4L2_CID_QCOM_IFE980_CAF_STATS:
+		if (iq->caf_cpu)
+			memcpy(ctrl->p_new.p_u32, iq->caf_cpu, VFE980_FD_CAF_BUF_SIZE);
+		else if (iq->caf_snapshot)
+			memcpy(ctrl->p_new.p_u32, iq->caf_snapshot, VFE980_FD_CAF_BUF_SIZE);
+		else
+			memset(ctrl->p_new.p_u32, 0, VFE980_FD_CAF_BUF_SIZE);
+		break;
+	default:
+		spin_unlock_irqrestore(&iq->lock, flags);
+		return -EINVAL;
+	}
 	spin_unlock_irqrestore(&iq->lock, flags);
 
 	return 0;
@@ -803,13 +923,25 @@ static const struct v4l2_ctrl_config vfe980_fd_ae_bg_stats_ctrl = {
 	.dims = { VFE980_FD_AE_BG_CELLS, VFE980_FD_AE_BG_CELL_WORDS },
 };
 
+static const struct v4l2_ctrl_config vfe980_fd_caf_stats_ctrl = {
+	.ops = &vfe980_fd_ctrl_ops,
+	.id = V4L2_CID_QCOM_IFE980_CAF_STATS,
+	.name = "IFE980 CAF Stats",
+	.type = V4L2_CTRL_TYPE_U32,
+	.flags = V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_READ_ONLY,
+	.min = 0,
+	.max = U32_MAX,
+	.step = 1,
+	.dims = { VFE980_FD_CAF_CELLS, VFE980_FD_CAF_CELL_WORDS },
+};
+
 int vfe980_fd_init_ctrls(struct vfe_line *line)
 {
 	struct vfe_device *vfe = to_vfe(line);
 	struct v4l2_ctrl *cc131_ctrl, *glut_ctrl, *lsc_ctrl;
 	int ret;
 
-	ret = v4l2_ctrl_handler_init(&line->ctrls, 10);
+	ret = v4l2_ctrl_handler_init(&line->ctrls, 11);
 	if (ret)
 		return ret;
 
@@ -825,6 +957,7 @@ int vfe980_fd_init_ctrls(struct vfe_line *line)
 	v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_ae_bg_stats_ctrl, NULL);
 	v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_abf451_strength_ctrl, NULL);
 	v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_wb141_ctrl, NULL);
+	v4l2_ctrl_new_custom(&line->ctrls, &vfe980_fd_caf_stats_ctrl, NULL);
 
 	if (line->ctrls.error) {
 		ret = line->ctrls.error;
