@@ -732,7 +732,13 @@ const char * __init of_flat_dt_get_machine_name(void)
 	const char *name;
 	unsigned long dt_root = of_get_flat_dt_root();
 
-	name = fdt_stringlist_get(initial_boot_params, dt_root, "model", 0, NULL);
+	name = fdt_stringlist_get(initial_boot_params, dt_root,
+				  "lenovo,mainline-model", 0, NULL);
+	if (!name)
+		name = fdt_stringlist_get(initial_boot_params, dt_root, "model", 0, NULL);
+	if (!name)
+		name = fdt_stringlist_get(initial_boot_params, dt_root,
+					  "lenovo,mainline-compatible", 0, NULL);
 	if (!name)
 		name = fdt_stringlist_get(initial_boot_params, dt_root,
 					  "compatible", 0, NULL);
@@ -1271,6 +1277,24 @@ static void *__init copy_device_tree(void *fdt)
 	return dt;
 }
 
+static void __init of_restore_root_property(struct device_node *root,
+					    const char *src_name,
+					    const char *dst_name)
+{
+	struct property *src, *dst;
+
+	src = of_find_property(root, src_name, NULL);
+	if (!src || !src->value || src->length <= 0)
+		return;
+
+	dst = of_find_property(root, dst_name, NULL);
+	if (!dst)
+		return;
+
+	dst->value = src->value;
+	dst->length = src->length;
+}
+
 /**
  * unflatten_device_tree - create tree of device_nodes from flat blob
  *
@@ -1301,6 +1325,11 @@ void __init unflatten_device_tree(void)
 
 	__unflatten_device_tree(fdt, NULL, &of_root,
 				early_init_dt_alloc_memory_arch, false);
+
+	if (of_root) {
+		of_restore_root_property(of_root, "lenovo,mainline-model", "model");
+		of_restore_root_property(of_root, "lenovo,mainline-compatible", "compatible");
+	}
 
 	/* Get pointer to "/chosen" and "/aliases" nodes for use everywhere */
 	of_alias_scan(early_init_dt_alloc_memory_arch);
