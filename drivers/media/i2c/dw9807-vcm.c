@@ -320,7 +320,7 @@ static int __maybe_unused dw9807_vcm_runtime_suspend(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct dw9807_device *dw9807_dev = sd_to_dw9807_vcm(sd);
-	const char tx_data[2] = { DW9807_CTL_ADDR, 0x00 };
+	const char tx_data[2] = { DW9807_CTL_ADDR, 0x01 };
 
 	/*
 	 * Do not ramp the actuator to 0 first: cutting the rail lets the lens
