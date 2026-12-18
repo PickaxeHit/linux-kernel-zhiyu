@@ -1846,7 +1846,15 @@ static struct drm_plane *dpu_plane_init_common(struct drm_device *dev,
 
 	pdpu->catalog = kms->catalog;
 
-	ret = drm_plane_create_zpos_property(plane, 0, 0, DPU_ZPOS_MAX);
+	/*
+	 * Pin hardware cursor planes strictly above all primary and overlay
+	 * planes so compositors that leave cursor zpos untouched cannot end up
+	 * blending the cursor underneath a full-screen primary plane.
+	 */
+	if (type == DRM_PLANE_TYPE_CURSOR)
+		ret = drm_plane_create_zpos_immutable_property(plane, DPU_ZPOS_MAX);
+	else
+		ret = drm_plane_create_zpos_property(plane, 0, 0, DPU_ZPOS_MAX - 1);
 	if (ret)
 		DPU_ERROR("failed to install zpos property, rc = %d\n", ret);
 
