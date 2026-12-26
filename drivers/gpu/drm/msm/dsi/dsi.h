@@ -123,6 +123,14 @@ void msm_dsi_host_snapshot(struct msm_disp_state *disp_state, struct mipi_dsi_ho
 void msm_dsi_host_test_pattern_en(struct mipi_dsi_host *host);
 struct drm_dsc_config *msm_dsi_host_get_dsc_config(struct mipi_dsi_host *host);
 bool msm_dsi_host_is_wide_bus_enabled(struct mipi_dsi_host *host);
+bool msm_dsi_host_can_seamless_dfps(struct mipi_dsi_host *host,
+				    bool is_bonded_dsi,
+				    const struct drm_display_mode *old_mode,
+				    const struct drm_display_mode *new_mode);
+void msm_dsi_host_dfps_update_timing(struct mipi_dsi_host *host,
+				     bool is_bonded_dsi,
+				     const struct drm_display_mode *mode);
+void msm_dsi_host_dfps_clear_db_mode(struct mipi_dsi_host *host);
 
 /* dsi phy */
 struct msm_dsi_phy;

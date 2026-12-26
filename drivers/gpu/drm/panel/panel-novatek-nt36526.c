@@ -489,8 +489,14 @@ static int nt36526_probe(struct mipi_dsi_device *dsi)
  * come from the stock tree's qcom,mdss_dsi_zhiyu_nt36526_csot_dsc_vid node.
  */
 #define ZHIYU_HDISPLAY	3504
-#define ZHIYU_HSYNC	16
-#define ZHIYU_HBP	64
+/*
+ * Bonded dual-DSI halves horizontal timings in both dsi_timing_setup() and
+ * dpu_encoder_phys_vid_setup_timing_engine().  Store 2x per-link horizontal
+ * porches here so each link gets the exact stock qcom,dfps-timings values and
+ * all four refresh rates share the ~183 MHz compressed pixel clock.
+ */
+#define ZHIYU_HSYNC	32
+#define ZHIYU_HBP	128
 #define ZHIYU_VDISPLAY	2190
 #define ZHIYU_VSYNC	4
 #define ZHIYU_VBP	220
@@ -522,12 +528,12 @@ static int nt36526_probe(struct mipi_dsi_device *dsi)
  * internal frame rate follows the frame period, not the bit clock.
  */
 #define ZHIYU_DFPS_MODE(_vfp) {							\
-	.clock = (ZHIYU_HDISPLAY + 77 + ZHIYU_HSYNC + 64) *			\
+	.clock = (ZHIYU_HDISPLAY + 154 + ZHIYU_HSYNC + ZHIYU_HBP) *		\
 		 (ZHIYU_VDISPLAY + 26 + ZHIYU_VSYNC + ZHIYU_VBP) * 120 / 1000,	\
 	.hdisplay = ZHIYU_HDISPLAY,						\
-	.hsync_start = ZHIYU_HDISPLAY + 77,					\
-	.hsync_end = ZHIYU_HDISPLAY + 77 + ZHIYU_HSYNC,				\
-	.htotal = ZHIYU_HDISPLAY + 77 + ZHIYU_HSYNC + 64,			\
+	.hsync_start = ZHIYU_HDISPLAY + 154,					\
+	.hsync_end = ZHIYU_HDISPLAY + 154 + ZHIYU_HSYNC,			\
+	.htotal = ZHIYU_HDISPLAY + 154 + ZHIYU_HSYNC + ZHIYU_HBP,		\
 	.vdisplay = ZHIYU_VDISPLAY,						\
 	.vsync_start = ZHIYU_VDISPLAY + (_vfp),					\
 	.vsync_end = ZHIYU_VDISPLAY + (_vfp) + ZHIYU_VSYNC,			\
@@ -537,9 +543,9 @@ static int nt36526_probe(struct mipi_dsi_device *dsi)
 }
 
 static const struct drm_display_mode zhiyu_display_modes[] = {
-	ZHIYU_MODE(26, 220, 77, 64, 120),	/* dfps-timings@0, preferred */
-	ZHIYU_MODE(26, 50, 60, 16, 144),	/* dfps-timings@3 */
-	ZHIYU_MODE(26, 157, 84, 288, 90),	/* dfps-timings@4 */
+	ZHIYU_MODE(26, 220, 154, 128, 120),	/* dfps-timings@0, preferred (per-link 77/16/64) */
+	ZHIYU_MODE(26, 50, 120, 32, 144),	/* dfps-timings@3 (per-link 60/16/16) */
+	ZHIYU_MODE(26, 157, 168, 576, 90),	/* dfps-timings@4 (per-link 84/16/288) */
 	/*
 	 * The stock 60/30 Hz entries stretch the vertical front porch (2466 and
 	 * 7346 lines) because they are part of the panel's dynamic-refresh-rate

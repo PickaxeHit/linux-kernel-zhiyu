@@ -753,7 +753,17 @@ void dpu_crtc_frame_event_cb(struct drm_crtc *crtc, u32 event)
  */
 void dpu_crtc_complete_commit(struct drm_crtc *crtc)
 {
+	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+	struct drm_encoder *encoder;
+
 	trace_dpu_crtc_complete_commit(DRMID(crtc));
+	if (cstate->seamless_dfps) {
+		drm_for_each_encoder_mask(encoder, crtc->dev,
+					  crtc->state->encoder_mask)
+			dpu_encoder_seamless_dfps_post(encoder);
+		drm_calc_timestamping_constants(crtc,
+						&crtc->state->adjusted_mode);
+	}
 	dpu_core_perf_crtc_update(crtc, 0);
 	_dpu_crtc_complete_flip(crtc);
 }
@@ -1121,6 +1131,9 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 
 		drm_for_each_encoder_mask(encoder, crtc->dev,
 				crtc->state->encoder_mask) {
+			if (cstate->seamless_dfps)
+				dpu_encoder_seamless_dfps(encoder,
+							  &crtc->state->adjusted_mode);
 			dpu_encoder_kickoff(encoder);
 			dpu_encoder_start_frame_done_timer(encoder);
 		}
@@ -1169,6 +1182,7 @@ static struct drm_crtc_state *dpu_crtc_duplicate_state(struct drm_crtc *crtc)
 
 	/* duplicate base helper */
 	__drm_atomic_helper_crtc_duplicate_state(crtc, &cstate->base);
+	cstate->seamless_dfps = false;
 
 	return &cstate->base;
 }

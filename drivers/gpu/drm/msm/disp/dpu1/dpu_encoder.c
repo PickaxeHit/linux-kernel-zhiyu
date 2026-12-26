@@ -2783,7 +2783,142 @@ static void dpu_encoder_frame_done_timeout(struct timer_list *t)
 	dpu_crtc_frame_event_cb(dpu_enc->crtc, event);
 }
 
+static int dpu_encoder_virt_atomic_check(struct drm_encoder *drm_enc,
+					 struct drm_crtc_state *crtc_state,
+					 struct drm_connector_state *conn_state)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct drm_crtc_state *old_crtc_state;
+	struct msm_drm_private *priv;
+	struct msm_dsi *msm_dsi;
+	const struct drm_display_mode *old_mode, *new_mode;
+	int dsi_idx;
+
+	if (!dpu_enc->enabled ||
+	    dpu_enc->disp_info.intf_type != INTF_DSI ||
+	    dpu_enc->disp_info.is_cmd_mode)
+		return 0;
+
+	if (!crtc_state->mode_changed || crtc_state->active_changed ||
+	    crtc_state->connectors_changed || crtc_state->color_mgmt_changed)
+		return 0;
+
+	old_crtc_state = drm_atomic_get_old_crtc_state(crtc_state->state,
+						       crtc_state->crtc);
+	if (!old_crtc_state || !old_crtc_state->enable ||
+	    !old_crtc_state->active || !crtc_state->enable ||
+	    !crtc_state->active)
+		return 0;
+
+	old_mode = &old_crtc_state->adjusted_mode;
+	new_mode = &crtc_state->adjusted_mode;
+	if (old_mode->hdisplay != new_mode->hdisplay ||
+	    old_mode->vdisplay != new_mode->vdisplay ||
+	    old_mode->flags != new_mode->flags)
+		return 0;
+
+	priv = drm_enc->dev->dev_private;
+	dsi_idx = dpu_enc->disp_info.h_tile_instance[0];
+	if (dsi_idx >= ARRAY_SIZE(priv->kms->dsi))
+		return 0;
+	msm_dsi = priv->kms->dsi[dsi_idx];
+
+	if (!msm_dsi_can_seamless_dfps(msm_dsi, old_mode, new_mode))
+		return 0;
+
+	to_dpu_crtc_state(crtc_state)->seamless_dfps = true;
+	crtc_state->mode_changed = false;
+	drm_dbg_atomic(drm_enc->dev,
+		       "[ENCODER:%d:%s] seamless DFPS %d -> %d Hz\n",
+		       drm_enc->base.id, drm_enc->name,
+		       drm_mode_vrefresh(old_mode),
+		       drm_mode_vrefresh(new_mode));
+	return 0;
+}
+
+static void dpu_encoder_wait_frame_edge(struct dpu_encoder_phys *master)
+{
+	int start_cnt, cur_cnt;
+	int i;
+
+	if (!master || !master->ops.get_frame_count)
+		return;
+
+	start_cnt = master->ops.get_frame_count(master);
+	for (i = 0; i < 200; i++) {
+		udelay(200);
+		cur_cnt = master->ops.get_frame_count(master);
+		if (cur_cnt != start_cnt)
+			return;
+	}
+	DPU_ERROR("DFPS frame edge wait timed out (frame=%d)\n", start_cnt);
+}
+
+void dpu_encoder_seamless_dfps(struct drm_encoder *drm_enc,
+			       const struct drm_display_mode *adj_mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	struct dpu_encoder_phys *master = dpu_enc->cur_master;
+	unsigned long flags;
+	unsigned int i;
+
+	if (!master || dpu_enc->disp_info.intf_type != INTF_DSI ||
+	    dpu_enc->disp_info.is_cmd_mode)
+		return;
+
+	/* Wait for any in-flight CTL flush to clear */
+	if (master->hw_ctl && master->hw_ctl->ops.get_flush_register) {
+		for (i = 0; i < 200; i++) {
+			if (!master->hw_ctl->ops.get_flush_register(master->hw_ctl))
+				break;
+			udelay(200);
+		}
+	}
+
+	/* Align right after a VSYNC frame edge for maximum headroom */
+	dpu_encoder_wait_frame_edge(master);
+
+	local_irq_save(flags);
+	for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++) {
+		u32 idx = dpu_enc->disp_info.h_tile_instance[i];
+
+		if (idx < ARRAY_SIZE(priv->kms->dsi) && priv->kms->dsi[idx])
+			msm_dsi_dfps_update_timing(priv->kms->dsi[idx],
+						   adj_mode);
+	}
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (phys->ops.dfps_update)
+			phys->ops.dfps_update(phys, adj_mode);
+	}
+	local_irq_restore(flags);
+}
+
+void dpu_encoder_seamless_dfps_post(struct drm_encoder *drm_enc)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	unsigned int i;
+
+	if (dpu_enc->disp_info.intf_type != INTF_DSI ||
+	    dpu_enc->disp_info.is_cmd_mode)
+		return;
+
+	/* Wait one frame edge after CTL_FLUSH latches before clearing DB_MODE */
+	dpu_encoder_wait_frame_edge(dpu_enc->cur_master);
+
+	for (i = 0; i < dpu_enc->disp_info.num_of_h_tiles; i++) {
+		u32 idx = dpu_enc->disp_info.h_tile_instance[i];
+
+		if (idx < ARRAY_SIZE(priv->kms->dsi) && priv->kms->dsi[idx])
+			msm_dsi_dfps_clear_db_mode(priv->kms->dsi[idx]);
+	}
+}
+
 static const struct drm_encoder_helper_funcs dpu_encoder_helper_funcs = {
+	.atomic_check = dpu_encoder_virt_atomic_check,
 	.atomic_mode_set = dpu_encoder_virt_atomic_mode_set,
 	.atomic_disable = dpu_encoder_virt_atomic_disable,
 	.atomic_enable = dpu_encoder_virt_atomic_enable,

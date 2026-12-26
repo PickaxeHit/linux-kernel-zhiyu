@@ -24,6 +24,33 @@ bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi)
 	return msm_dsi_host_is_wide_bus_enabled(msm_dsi->host);
 }
 
+bool msm_dsi_can_seamless_dfps(struct msm_dsi *msm_dsi,
+			       const struct drm_display_mode *old_mode,
+			       const struct drm_display_mode *new_mode)
+{
+	if (!msm_dsi || !msm_dsi->host)
+		return false;
+	return msm_dsi_host_can_seamless_dfps(msm_dsi->host,
+					      msm_dsi_is_bonded_dsi(msm_dsi),
+					      old_mode, new_mode);
+}
+
+void msm_dsi_dfps_update_timing(struct msm_dsi *msm_dsi,
+				const struct drm_display_mode *mode)
+{
+	if (!msm_dsi || !msm_dsi->host)
+		return;
+	msm_dsi_host_dfps_update_timing(msm_dsi->host,
+					msm_dsi_is_bonded_dsi(msm_dsi), mode);
+}
+
+void msm_dsi_dfps_clear_db_mode(struct msm_dsi *msm_dsi)
+{
+	if (!msm_dsi || !msm_dsi->host)
+		return;
+	msm_dsi_host_dfps_clear_db_mode(msm_dsi->host);
+}
+
 static int dsi_get_phy(struct msm_dsi *msm_dsi)
 {
 	struct platform_device *pdev = msm_dsi->pdev;

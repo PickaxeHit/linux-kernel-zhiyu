@@ -2842,6 +2842,98 @@ void msm_dsi_host_test_pattern_en(struct mipi_dsi_host *host)
 				DSI_TEST_PATTERN_GEN_CMD_STREAM0_TRIGGER_SW_TRIGGER);
 }
 
+/* Note: on DSI 6G, ctrl_base is offset by +4 from physical base */
+#define REG_DSI_TIMING_FLUSH	0x000001e0
+#define REG_DSI_TIMING_DB_MODE	0x000001e4
+
+bool msm_dsi_host_can_seamless_dfps(struct mipi_dsi_host *host,
+				    bool is_bonded_dsi,
+				    const struct drm_display_mode *old_mode,
+				    const struct drm_display_mode *new_mode)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	unsigned long old_pclk, new_pclk, diff;
+
+	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO))
+		return false;
+
+	if (old_mode->hdisplay != new_mode->hdisplay ||
+	    old_mode->vdisplay != new_mode->vdisplay)
+		return false;
+
+	old_pclk = dsi_get_pclk_rate(old_mode, msm_host->dsc, is_bonded_dsi);
+	new_pclk = dsi_get_pclk_rate(new_mode, msm_host->dsc, is_bonded_dsi);
+	if (!old_pclk || !new_pclk)
+		return false;
+
+	diff = old_pclk > new_pclk ? old_pclk - new_pclk : new_pclk - old_pclk;
+	/* Allow up to 0.5% compressed pclk delta (same DSI PLL, porch-only DFPS) */
+	return diff * 1000UL <= old_pclk * 5UL;
+}
+
+void msm_dsi_host_dfps_update_timing(struct mipi_dsi_host *host,
+				     bool is_bonded_dsi,
+				     const struct drm_display_mode *mode)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	u32 hs_start = 0, vs_start = 0;
+	u32 h_total = mode->htotal;
+	u32 v_total = mode->vtotal;
+	u32 hs_end = mode->hsync_end - mode->hsync_start;
+	u32 vs_end = mode->vsync_end - mode->vsync_start;
+	u32 ha_start = h_total - mode->hsync_start;
+	u32 ha_end = ha_start + mode->hdisplay;
+	u32 va_start = v_total - mode->vsync_start;
+	u32 va_end = va_start + mode->vdisplay;
+	u32 hdisplay = mode->hdisplay;
+	bool wide_bus_enabled = msm_dsi_host_is_wide_bus_enabled(host);
+
+	if (msm_host->mode)
+		drm_mode_copy(msm_host->mode, mode);
+
+	if (is_bonded_dsi) {
+		h_total /= 2;
+		hs_end /= 2;
+		ha_start /= 2;
+		ha_end /= 2;
+		hdisplay /= 2;
+	}
+
+	if (msm_host->dsc) {
+		struct drm_dsc_config *dsc = msm_host->dsc;
+		u32 bits_per_pclk = wide_bus_enabled ?
+				    (dsc->bits_per_component * 3) : 24;
+
+		h_total -= hdisplay;
+		hdisplay = DIV_ROUND_UP(msm_dsc_get_bytes_per_line(dsc) * 8,
+					bits_per_pclk);
+		h_total += hdisplay;
+		ha_end = ha_start + hdisplay;
+	}
+
+	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, 1);
+	dsi_write(msm_host, REG_DSI_ACTIVE_H,
+		  DSI_ACTIVE_H_START(ha_start) | DSI_ACTIVE_H_END(ha_end));
+	dsi_write(msm_host, REG_DSI_ACTIVE_V,
+		  DSI_ACTIVE_V_START(va_start) | DSI_ACTIVE_V_END(va_end));
+	dsi_write(msm_host, REG_DSI_TOTAL,
+		  DSI_TOTAL_H_TOTAL(h_total - 1) | DSI_TOTAL_V_TOTAL(v_total - 1));
+	dsi_write(msm_host, REG_DSI_ACTIVE_HSYNC,
+		  DSI_ACTIVE_HSYNC_START(hs_start) | DSI_ACTIVE_HSYNC_END(hs_end));
+	dsi_write(msm_host, REG_DSI_ACTIVE_VSYNC_HPOS, 0);
+	dsi_write(msm_host, REG_DSI_ACTIVE_VSYNC_VPOS,
+		  DSI_ACTIVE_VSYNC_VPOS_START(vs_start) |
+		  DSI_ACTIVE_VSYNC_VPOS_END(vs_end));
+	dsi_write(msm_host, REG_DSI_TIMING_FLUSH, 1);
+}
+
+void msm_dsi_host_dfps_clear_db_mode(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, 0);
+}
+
 struct drm_dsc_config *msm_dsi_host_get_dsc_config(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
