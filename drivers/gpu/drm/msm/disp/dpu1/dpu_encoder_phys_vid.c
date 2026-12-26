@@ -297,6 +297,8 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	}
 
 	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
+	phys_enc->vid_hsync_period = get_horizontal_total(&timing_params);
+	phys_enc->vid_vsync_period = get_vertical_total(&timing_params);
 
 	fmt = mdp_get_format(&phys_enc->dpu_kms->base, fmt_fourcc, 0);
 	DPU_DEBUG_VIDENC(phys_enc, "fmt_fourcc 0x%X\n", fmt_fourcc);
@@ -359,6 +361,8 @@ static void dpu_encoder_phys_vid_dfps_update(
 	}
 
 	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
+	phys_enc->vid_hsync_period = get_horizontal_total(&timing_params);
+	phys_enc->vid_vsync_period = get_vertical_total(&timing_params);
 	fmt = mdp_get_format(&phys_enc->dpu_kms->base, fmt_fourcc, 0);
 
 	phys_enc->hw_intf->ops.setup_timing_gen(phys_enc->hw_intf,
@@ -589,6 +593,63 @@ static int dpu_encoder_phys_vid_wait_for_commit_done(
 	return 0;
 }
 
+static void dpu_encoder_phys_vid_update_vrr(
+		struct dpu_encoder_phys *phys_enc)
+{
+	struct drm_crtc *crtc;
+	unsigned long lock_flags;
+	bool want_vrr;
+	u32 mode_vrefresh, min_vfreq = 30;
+	u32 max_vtotal_lines, max_vtotal_clks;
+
+	if (!phys_enc->hw_intf || !phys_enc->hw_intf->ops.setup_avr ||
+	    phys_enc->enable_state == DPU_ENC_DISABLED)
+		return;
+
+	crtc = phys_enc->parent ? phys_enc->parent->crtc : NULL;
+	want_vrr = crtc && crtc->state && crtc->state->vrr_enabled;
+	mode_vrefresh = drm_mode_vrefresh(&phys_enc->cached_mode);
+	/*
+	 * The 120/60 Hz timing family (vbp >= 200) carries the NT36526E TDDI
+	 * active-stylus / touch TDM schedule and triggers touch firmware
+	 * watchdog resets under variable VFP. Restrict AVR/VRR to the 144 Hz
+	 * and 90 Hz modes (vbp < 200), which run stably down to 30 Hz.
+	 */
+	if ((phys_enc->cached_mode.vtotal - phys_enc->cached_mode.vsync_end) >= 200)
+		want_vrr = false;
+
+	if (want_vrr && phys_enc->vid_hsync_period &&
+	    phys_enc->vid_vsync_period && mode_vrefresh > min_vfreq) {
+		max_vtotal_lines = DIV_ROUND_UP(phys_enc->vid_vsync_period *
+						mode_vrefresh, min_vfreq);
+		max_vtotal_clks = max_vtotal_lines * phys_enc->vid_hsync_period;
+
+		if (!phys_enc->vrr_enabled ||
+		    phys_enc->avr_vtotal_clks != max_vtotal_clks) {
+			spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+			phys_enc->hw_intf->ops.setup_avr(phys_enc->hw_intf,
+							 true, max_vtotal_clks);
+			spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+			if (phys_enc->hw_ctl &&
+			    phys_enc->hw_ctl->ops.update_pending_flush_intf)
+				phys_enc->hw_ctl->ops.update_pending_flush_intf(
+					phys_enc->hw_ctl, phys_enc->hw_intf->idx);
+			phys_enc->vrr_enabled = true;
+			phys_enc->avr_vtotal_clks = max_vtotal_clks;
+		}
+	} else if (phys_enc->vrr_enabled) {
+		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+		phys_enc->hw_intf->ops.setup_avr(phys_enc->hw_intf, false, 0);
+		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+		if (phys_enc->hw_ctl &&
+		    phys_enc->hw_ctl->ops.update_pending_flush_intf)
+			phys_enc->hw_ctl->ops.update_pending_flush_intf(
+				phys_enc->hw_ctl, phys_enc->hw_intf->idx);
+		phys_enc->vrr_enabled = false;
+		phys_enc->avr_vtotal_clks = 0;
+	}
+}
+
 static void dpu_encoder_phys_vid_prepare_for_kickoff(
 		struct dpu_encoder_phys *phys_enc)
 {
@@ -597,6 +658,8 @@ static void dpu_encoder_phys_vid_prepare_for_kickoff(
 	struct drm_encoder *drm_enc;
 
 	drm_enc = phys_enc->parent;
+
+	dpu_encoder_phys_vid_update_vrr(phys_enc);
 
 	ctl = phys_enc->hw_ctl;
 	if (!ctl->ops.wait_reset_status)
@@ -658,6 +721,11 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 	}
 
 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+	if (phys_enc->vrr_enabled && phys_enc->hw_intf->ops.setup_avr) {
+		phys_enc->hw_intf->ops.setup_avr(phys_enc->hw_intf, false, 0);
+		phys_enc->vrr_enabled = false;
+		phys_enc->avr_vtotal_clks = 0;
+	}
 	phys_enc->hw_intf->ops.enable_timing(phys_enc->hw_intf, 0);
 	if (dpu_encoder_phys_vid_is_master(phys_enc))
 		dpu_encoder_phys_inc_pending(phys_enc);
@@ -723,6 +791,13 @@ static void dpu_encoder_phys_vid_handle_post_kickoff(
 		phys_enc->hw_intf->ops.enable_timing(phys_enc->hw_intf, 1);
 		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 		phys_enc->enable_state = DPU_ENC_ENABLED;
+	}
+
+	if (phys_enc->vrr_enabled && phys_enc->hw_intf &&
+	    phys_enc->hw_intf->ops.trigger_avr) {
+		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+		phys_enc->hw_intf->ops.trigger_avr(phys_enc->hw_intf);
+		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 	}
 }
 

@@ -281,6 +281,28 @@ static void dpu_hw_intf_enable_timing_engine(
 	DPU_REG_WRITE(c, INTF_TIMING_ENGINE_EN, enable != 0);
 }
 
+static void dpu_hw_intf_setup_avr(struct dpu_hw_intf *intf, bool enable,
+				  u32 max_vtotal_clks)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+
+	if (enable) {
+		DPU_REG_WRITE(c, INTF_AVR_VTOTAL, max_vtotal_clks);
+		DPU_REG_WRITE(c, INTF_AVR_MODE, 0);
+		DPU_REG_WRITE(c, INTF_AVR_CONTROL, BIT(0));
+	} else {
+		DPU_REG_WRITE(c, INTF_AVR_CONTROL, 0);
+		DPU_REG_WRITE(c, INTF_AVR_TRIGGER, BIT(0));
+	}
+}
+
+static void dpu_hw_intf_trigger_avr(struct dpu_hw_intf *intf)
+{
+	struct dpu_hw_blk_reg_map *c = &intf->hw;
+
+	DPU_REG_WRITE(c, INTF_AVR_TRIGGER, BIT(0));
+}
+
 static void dpu_hw_intf_setup_prg_fetch(
 		struct dpu_hw_intf *intf,
 		const struct dpu_hw_intf_prog_fetch *fetch)
@@ -659,6 +681,8 @@ struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
 		else
 			c->ops.vsync_sel = dpu_hw_intf_vsync_sel;
 		c->ops.disable_autorefresh = dpu_hw_intf_disable_autorefresh;
+		c->ops.setup_avr = dpu_hw_intf_setup_avr;
+		c->ops.trigger_avr = dpu_hw_intf_trigger_avr;
 	}
 
 	/* Technically, INTF_CONFIG2 is present for DPU 5.0+, but

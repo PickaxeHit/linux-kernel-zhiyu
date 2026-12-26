@@ -350,6 +350,8 @@ static int nt36526_get_modes(struct drm_panel *panel,
 
 	connector->display_info.width_mm = panel_info->modes[0].width_mm;
 	connector->display_info.height_mm = panel_info->modes[0].height_mm;
+	connector->display_info.monitor_range.min_vfreq = 30;
+	connector->display_info.monitor_range.max_vfreq = 144;
 	ctx->connector = connector;
 
 	return panel_info->num_modes;

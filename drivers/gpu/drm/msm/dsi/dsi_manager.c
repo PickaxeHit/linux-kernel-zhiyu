@@ -498,6 +498,11 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 		return PTR_ERR(connector);
 	}
 
+	if (!msm_dsi_is_cmd_mode(msm_dsi)) {
+		drm_connector_attach_vrr_capable_property(connector);
+		drm_connector_set_vrr_capable_property(connector, true);
+	}
+
 	return 0;
 }
 
