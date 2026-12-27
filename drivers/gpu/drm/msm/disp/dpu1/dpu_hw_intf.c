@@ -292,7 +292,6 @@ static void dpu_hw_intf_setup_avr(struct dpu_hw_intf *intf, bool enable,
 		DPU_REG_WRITE(c, INTF_AVR_CONTROL, BIT(0));
 	} else {
 		DPU_REG_WRITE(c, INTF_AVR_CONTROL, 0);
-		DPU_REG_WRITE(c, INTF_AVR_TRIGGER, BIT(0));
 	}
 }
 

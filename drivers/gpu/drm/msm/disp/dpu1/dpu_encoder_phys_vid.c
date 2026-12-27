@@ -299,6 +299,10 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
 	phys_enc->vid_hsync_period = get_horizontal_total(&timing_params);
 	phys_enc->vid_vsync_period = get_vertical_total(&timing_params);
+	phys_enc->vrr_enabled = false;
+	phys_enc->avr_vtotal_clks = 0;
+	if (phys_enc->hw_intf->ops.setup_avr)
+		phys_enc->hw_intf->ops.setup_avr(phys_enc->hw_intf, false, 0);
 
 	fmt = mdp_get_format(&phys_enc->dpu_kms->base, fmt_fourcc, 0);
 	DPU_DEBUG_VIDENC(phys_enc, "fmt_fourcc 0x%X\n", fmt_fourcc);
@@ -603,7 +607,7 @@ static void dpu_encoder_phys_vid_update_vrr(
 	u32 max_vtotal_lines, max_vtotal_clks;
 
 	if (!phys_enc->hw_intf || !phys_enc->hw_intf->ops.setup_avr ||
-	    phys_enc->enable_state == DPU_ENC_DISABLED)
+	    phys_enc->enable_state != DPU_ENC_ENABLED)
 		return;
 
 	crtc = phys_enc->parent ? phys_enc->parent->crtc : NULL;
@@ -640,6 +644,8 @@ static void dpu_encoder_phys_vid_update_vrr(
 	} else if (phys_enc->vrr_enabled) {
 		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
 		phys_enc->hw_intf->ops.setup_avr(phys_enc->hw_intf, false, 0);
+		if (phys_enc->hw_intf->ops.trigger_avr)
+			phys_enc->hw_intf->ops.trigger_avr(phys_enc->hw_intf);
 		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 		if (phys_enc->hw_ctl &&
 		    phys_enc->hw_ctl->ops.update_pending_flush_intf)
@@ -723,6 +729,10 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
 	if (phys_enc->vrr_enabled && phys_enc->hw_intf->ops.setup_avr) {
 		phys_enc->hw_intf->ops.setup_avr(phys_enc->hw_intf, false, 0);
+		if (phys_enc->hw_ctl &&
+		    phys_enc->hw_ctl->ops.update_pending_flush_intf)
+			phys_enc->hw_ctl->ops.update_pending_flush_intf(
+				phys_enc->hw_ctl, phys_enc->hw_intf->idx);
 		phys_enc->vrr_enabled = false;
 		phys_enc->avr_vtotal_clks = 0;
 	}
